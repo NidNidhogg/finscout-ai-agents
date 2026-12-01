@@ -13,153 +13,22 @@
  */
 
 import 'dotenv/config';
-import { randomUUID } from 'crypto';
-import Database from 'better-sqlite3';
-import { GoogleGenAI, Type } from '@google/genai';
+import { openReviewDatabase } from '../review-queue/database';
 import { FirecrawlFetcher } from '../enrichment/website/FirecrawlFetcher';
 import { createWebsiteEnricher, WebsiteEnrichmentError } from '../enrichment/EnrichmentEngine';
 import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enrichedProfile';
 import type { EnrichedProfile, ReviewAnnotation } from '../schema/enrichedProfile';
 import { scoreProfile } from '../sales-factory/scoreProfile';
 import type { IcpTier } from '../sales-factory/scoreProfile';
+import { getAIProvider } from '../config/ai-provider';
+import { CodexClient, CodexError } from '../services/CodexClient';
+import { buildFounderMarkdown, extractFounders } from '../enrichment/founders';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
 const DB_PATH = process.env['REVIEW_DB_PATH'] ?? 'data/review-queue.db';
 const SYSTEM_REVIEWER = 'system:enrich-pending';
-const FOUNDER_MODEL = process.env['GEMINI_MODEL'] ?? 'gemini-2.5-flash';
-// Same cap as AgentExecutionHarness — keeps Gemini token cost predictable.
-const FOUNDER_MARKDOWN_CAP = 8_000;
-
-// ── Founder extraction ────────────────────────────────────────────────────────
-
-interface FounderSignal {
-  name?: string;
-  role?: string;
-  xHandle?: string;
-  linkedinUrl?: string;
-  githubUrl?: string;
-  bioSnippet?: string;
-  isFoundingEngineer?: boolean;
-}
-
-// Prioritise pages that are likely to name founders.
-const TEAM_PAGE_RE = /\/(about|team|founders?|people|leadership|crew)\b/i;
-
-// Concatenate markdown from crawled pages up to FOUNDER_MARKDOWN_CAP chars,
-// with team/about pages sorted first to maximise signal density.
-function buildFounderMarkdown(websiteMarkdown: Record<string, string>): string {
-  const entries = Object.entries(websiteMarkdown).sort(([a], [b]) => {
-    return (TEAM_PAGE_RE.test(a) ? 0 : 1) - (TEAM_PAGE_RE.test(b) ? 0 : 1);
-  });
-  let combined = '';
-  for (const [url, md] of entries) {
-    const chunk = `\n\n[Page: ${url}]\n${md}`;
-    const remaining = FOUNDER_MARKDOWN_CAP - combined.length;
-    if (remaining <= 100) break;
-    combined += chunk.length <= remaining ? chunk : chunk.slice(0, remaining);
-  }
-  return combined.trim();
-}
-
-function isValidUrl(s: unknown): s is string {
-  if (typeof s !== 'string' || !s) return false;
-  try { new URL(s); return true; } catch { return false; }
-}
-
-// GitHub profile URLs have exactly one non-empty path segment (/username).
-// Repo URLs (/org/repo) have two — we reject those to avoid noise.
-function isGithubProfileUrl(url: string): boolean {
-  try {
-    const u = new URL(url);
-    if (!u.hostname.includes('github.com')) return false;
-    return u.pathname.split('/').filter(Boolean).length === 1;
-  } catch { return false; }
-}
-
-function normaliseFounder(f: Record<string, unknown>): FounderSignal {
-  const out: FounderSignal = {};
-  if (typeof f['name'] === 'string' && f['name'])       out.name       = f['name'];
-  if (typeof f['role'] === 'string' && f['role'])       out.role       = f['role'];
-  // xHandle must start with @ — if the LLM omitted it, ignore.
-  if (typeof f['xHandle'] === 'string' && f['xHandle'].startsWith('@'))
-                                                         out.xHandle    = f['xHandle'];
-  if (isValidUrl(f['linkedinUrl']) && String(f['linkedinUrl']).includes('linkedin.com'))
-                                                         out.linkedinUrl = String(f['linkedinUrl']);
-  if (isValidUrl(f['githubUrl']) && isGithubProfileUrl(String(f['githubUrl'])))
-                                                         out.githubUrl  = String(f['githubUrl']);
-  if (typeof f['bioSnippet'] === 'string' && f['bioSnippet'])
-                                                         out.bioSnippet = f['bioSnippet'];
-  if (typeof f['isFoundingEngineer'] === 'boolean')      out.isFoundingEngineer = f['isFoundingEngineer'];
-  return out;
-}
-
-// Calls Gemini at temperature=0 with a strict JSON schema.
-// Returns an empty array on any failure — founder extraction is non-fatal.
-// Anti-hallucination: the prompt explicitly forbids inference from company name/domain.
-async function extractFounders(
-  markdown: string,
-  geminiApiKey: string,
-): Promise<FounderSignal[]> {
-  if (!markdown) return [];
-
-  const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-  const generate = (prompt: string) =>
-    ai.models.generateContent({
-      model: FOUNDER_MODEL,
-      contents: prompt,
-      config: {
-        temperature: 0,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            founders: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name:               { type: Type.STRING },
-                  role:               { type: Type.STRING },
-                  xHandle:            { type: Type.STRING },
-                  linkedinUrl:        { type: Type.STRING },
-                  githubUrl:          { type: Type.STRING },
-                  bioSnippet:         { type: Type.STRING },
-                  isFoundingEngineer: { type: Type.BOOLEAN },
-                },
-              },
-            },
-          },
-          required: ['founders'],
-        },
-      },
-    });
-
-  const prompt = `Extract founder and C-suite leadership signals from the website markdown below.
-
-INVARIANT RULES — violation corrupts the sales pipeline:
-1. Only extract names, handles, and URLs that appear VERBATIM in the markdown.
-2. Do NOT infer, guess, or derive any value from company names, domain names, or surrounding context.
-3. Do NOT hallucinate. If you are not certain a value is literally present, set that field to an empty string.
-4. Only include people with a clear founding or C-suite role: CEO, CTO, CPO, co-founder, founding engineer. Exclude advisors, investors, and board members.
-5. xHandle: must start with @. Only include if the @ handle appears literally in the text.
-6. linkedinUrl: full https://linkedin.com/in/... URL only. Only if literally present.
-7. githubUrl: full https://github.com/<username> profile URL only (not a repo). Only if literally present.
-8. If no qualifying founder or C-suite executive is clearly identified, return {"founders": []}.
-
-MARKDOWN:
-${markdown}`;
-
-  const result = await generate(prompt);
-  const raw = JSON.parse(result.text ?? '{}') as { founders?: unknown[] };
-
-  if (!Array.isArray(raw.founders)) return [];
-
-  return raw.founders
-    .filter((f): f is Record<string, unknown> => typeof f === 'object' && f !== null)
-    .map(normaliseFounder)
-    .filter((f) => Boolean(f.name ?? f.xHandle ?? f.linkedinUrl ?? f.githubUrl));
-}
+const PROVIDER = getAIProvider('founders');
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -263,14 +132,16 @@ function mergeEnrichment(
 
 async function main(): Promise<void> {
   const firecrawlApiKey = process.env['FIRECRAWL_API_KEY'];
-  if (!firecrawlApiKey) {
+  if (PROVIDER === 'gemini' && !firecrawlApiKey) {
     console.error('[enrich-pending] ERROR: FIRECRAWL_API_KEY is required.');
     process.exit(1);
   }
   // Optional — founder extraction is skipped gracefully when absent.
   const geminiApiKey = process.env['GEMINI_API_KEY'];
 
-  const db = new Database(DB_PATH);
+  if (PROVIDER === 'codex') await new CodexClient().checkReady();
+
+  const db = openReviewDatabase(DB_PATH);
   const rows = db
     .prepare<[], QueueRow>(`SELECT id, profile_json FROM queue_items WHERE status IN ('pending', 'needs_retry')`)
     .all();
@@ -282,8 +153,9 @@ async function main(): Promise<void> {
 
   console.log(`[enrich-pending] ${rows.length} pending item(s) to process.\n`);
 
-  const pageFetcher = new FirecrawlFetcher({ apiKey: firecrawlApiKey });
-  const websiteEnricher = createWebsiteEnricher({ pageFetcher });
+  const websiteEnricher = firecrawlApiKey
+    ? createWebsiteEnricher({ pageFetcher: new FirecrawlFetcher({ apiKey: firecrawlApiKey }) })
+    : undefined;
 
   const reviewStmt = db.prepare<[string, string, string, string], void>(
     `UPDATE queue_items
@@ -333,33 +205,11 @@ async function main(): Promise<void> {
       process.stdout.write(`previously crawled (${profile.sources.websiteCrawl.lastFetched.slice(0, 10)}) — carrying forward\n`);
       skippedCrawl++;
     } else {
+      if (!websiteEnricher) throw new Error('FIRECRAWL_API_KEY is required to crawl an uncached website.');
       try {
         const enrichData = await websiteEnricher.enrich(websiteUrl);
         finalProfile = mergeEnrichment(profile, enrichData);
         crawled = true;
-
-        // Founder extraction — runs only when Gemini key is present.
-        // Non-fatal: any error falls through with founders staying empty.
-        if (geminiApiKey) {
-          const founderMd = buildFounderMarkdown(finalProfile.rawContent.websiteMarkdown);
-          if (founderMd) {
-            try {
-              const founders = await extractFounders(founderMd, geminiApiKey);
-              if (founders.length > 0) {
-                finalProfile = EnrichedProfileSchema.parse({
-                  ...finalProfile,
-                  team: { ...finalProfile.team, founders },
-                });
-                const names = founders
-                  .map((f) => `${f.name ?? f.xHandle ?? '?'}${f.role ? ` (${f.role})` : ''}`)
-                  .join(', ');
-                console.log(`\n    founders: ${names}`);
-              }
-            } catch {
-              // Extraction failed — continue without founder data.
-            }
-          }
-        }
 
         const stack = finalProfile.product.stackMentions.join(', ') || '—';
         const arch = finalProfile.product.architectureTerms.slice(0, 4).join(', ') || '—';
@@ -375,6 +225,30 @@ async function main(): Promise<void> {
       }
     }
 
+    // Extract founders from fresh or cached website evidence.
+    // Authentication and quota errors preserve the item for a later run.
+    if ((geminiApiKey || PROVIDER === 'codex') &&
+        (crawled || finalProfile.team.founders.length === 0)) {
+      const founderMd = buildFounderMarkdown(finalProfile.rawContent.websiteMarkdown);
+      if (founderMd) {
+        try {
+          const founders = await extractFounders(founderMd, geminiApiKey, PROVIDER);
+          if (founders.length > 0) {
+            finalProfile = EnrichedProfileSchema.parse({
+              ...finalProfile,
+              team: { ...finalProfile.team, founders },
+            });
+            const names = founders
+              .map((f) => `${f.name ?? f.xHandle ?? '?'}${f.role ? ` (${f.role})` : ''}`)
+              .join(', ');
+            console.log(`\n    founders: ${names}`);
+          }
+        } catch (error) {
+          if (error instanceof CodexError) throw error;
+          // Extraction failed — continue without founder data.
+        }
+      }
+    }
     // Throttle: pause after every Firecrawl request before the next iteration.
     // Placed here — before any `continue` — so it runs regardless of which
     // circuit-breaker path the item takes.

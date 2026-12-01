@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { createReviewQueue } from '../review-queue/ReviewQueue';
 import type { ReviewQueueStats } from '../review-queue/types';
 
@@ -46,7 +46,7 @@ export function formatStats(stats: ReviewQueueStats): string {
 
 async function main(): Promise<void> {
   const dbPath = process.env['REVIEW_DB_PATH'] ?? 'data/review-queue.db';
-  const db = new Database(dbPath);
+  const db = openReviewDatabase(dbPath);
   const queue = createReviewQueue({ db });
   const stats = await queue.getStats();
   console.log(formatStats(stats));

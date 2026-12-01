@@ -7,24 +7,28 @@
  * Usage:
  *   npx ts-node src/cli/generate-outreach.ts
  *
- * Requires: GEMINI_API_KEY, FIRECRAWL_API_KEY, X_BEARER_TOKEN
+ * Requires: ChatGPT login with OUTREACH_PROVIDER=codex, or Gemini API credentials.
+ *           FIRECRAWL_API_KEY and X_BEARER_TOKEN are used for external research.
  *           REVIEW_DB_PATH (optional, defaults to data/review-queue.db)
  */
 
 import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enrichedProfile';
 import { AgentExecutionHarness, NO_SIGNALS_SENTINEL } from '../agent/AgentExecutionHarness';
 import type { RunContext } from '../agent/AgentExecutionHarness';
 import { lintDraft } from '../services/draft-linter';
+import { getAIModel, getAIProvider } from '../config/ai-provider';
+import { CodexClient, CodexError } from '../services/CodexClient';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
 const DB_PATH = process.env['REVIEW_DB_PATH'] ?? 'data/review-queue.db';
 const EXPORTS_DIR = 'data/exports';
-const MODEL = process.env['GEMINI_MODEL'] ?? 'gemini-2.5-flash';
+const PROVIDER = getAIProvider('outreach');
+const MODEL = getAIModel(PROVIDER);
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -45,19 +49,6 @@ interface EmailDraft {
   budgetExhausted: boolean;
   lintScore: number;
   lintViolations: string[];
-}
-
-// ── queue_items column migration ──────────────────────────────────────────────
-
-function ensureDraftLintColumns(db: Database.Database): void {
-  const cols = (db.prepare('PRAGMA table_info(queue_items)').all() as { name: string }[])
-    .map((c) => c.name);
-  if (!cols.includes('draft_score')) {
-    db.exec('ALTER TABLE queue_items ADD COLUMN draft_score REAL');
-  }
-  if (!cols.includes('draft_violations_json')) {
-    db.exec('ALTER TABLE queue_items ADD COLUMN draft_violations_json TEXT');
-  }
 }
 
 // ── Source routing ────────────────────────────────────────────────────────────
@@ -148,6 +139,8 @@ function renderMarkdown(drafts: EmailDraft[], generatedAt: string): string {
     '',
     `**Generated:** ${generatedAt}  `,
     `**Model:** ${MODEL}  `,
+    `**Provider:** ${PROVIDER}  `,
+    `**Billing:** ${PROVIDER === 'codex' ? 'ChatGPT subscription' : 'API'}  `,
     `**Drafts:** ${drafts.length}`,
     '',
     '> Human-in-the-loop. Review each draft, edit as needed, send manually.',
@@ -187,28 +180,30 @@ function renderMarkdown(drafts: EmailDraft[], generatedAt: string): string {
 
 async function main(): Promise<void> {
   const geminiApiKey = process.env['GEMINI_API_KEY'];
-  if (!geminiApiKey) {
+  if (PROVIDER === 'gemini' && !geminiApiKey) {
     console.error('[generate-outreach] ERROR: GEMINI_API_KEY is required.');
     process.exit(1);
   }
 
   const firecrawlApiKey = process.env['FIRECRAWL_API_KEY'];
-  if (!firecrawlApiKey) {
+  if (PROVIDER === 'gemini' && !firecrawlApiKey) {
     console.error('[generate-outreach] ERROR: FIRECRAWL_API_KEY is required.');
     process.exit(1);
   }
 
   const xBearerToken = process.env['X_BEARER_TOKEN'];
-  if (!xBearerToken) {
+  if (PROVIDER === 'gemini' && !xBearerToken) {
     console.error('[generate-outreach] ERROR: X_BEARER_TOKEN is required.');
     process.exit(1);
   }
 
-  const db = new Database(DB_PATH);
-  ensureDraftLintColumns(db);
+  if (PROVIDER === 'codex') await new CodexClient().checkReady();
+
+  const db = openReviewDatabase(DB_PATH);
 
   const harness = new AgentExecutionHarness({
     db,
+    provider: PROVIDER,
     geminiApiKey,
     firecrawlApiKey,
     xBearerToken,
@@ -268,6 +263,9 @@ async function main(): Promise<void> {
 
     try {
       const record = await harness.run(row.id, context);
+      totalCostUsd += record.costUsd ?? 0;
+      totalInputTokens += record.inputTokens;
+      totalOutputTokens += record.outputTokens;
 
       const isNoSignals =
         record.draftBody === NO_SIGNALS_SENTINEL ||
@@ -298,12 +296,12 @@ async function main(): Promise<void> {
         });
         const budgetNote =
           record.status === 'budget_exhausted' ? ` [budget_exhausted @ iter ${record.iterationCount}]` : '';
-        totalCostUsd += record.costUsd;
-        totalInputTokens += record.inputTokens;
-        totalOutputTokens += record.outputTokens;
+        const billingNote = record.costUsd === null
+          ? 'ChatGPT subscription'
+          : 'cost $' + record.costUsd.toFixed(4);
         console.log(
           `done (${record.iterationCount} iteration(s)${budgetNote}` +
-          ` · cost $${record.costUsd.toFixed(4)} · ${record.inputTokens}+${record.outputTokens} tok)`,
+          ` · ${billingNote} · ${record.inputTokens}+${record.outputTokens} tok)`,
         );
         if (lint.violations.length > 0) {
           console.log(
@@ -321,6 +319,7 @@ async function main(): Promise<void> {
         "UPDATE queue_items SET status = 'reviewed' WHERE id = ? AND status = 'agent-running'",
       ).run(row.id);
       failed++;
+      if (err instanceof CodexError) break;
     }
   }
 
@@ -342,6 +341,11 @@ async function main(): Promise<void> {
     console.log(`[generate-outreach] ${discarded} discarded (agent found no technical signals).`);
   if (failed > 0)
     console.log(`[generate-outreach] ${failed} failed (agent error — status rolled back to reviewed).`);
+  if (PROVIDER === 'codex') {
+    console.log('[generate-outreach] ChatGPT subscription · ' +
+      totalInputTokens + '+' + totalOutputTokens + ' tokens · monetary cost unavailable');
+  }
+  if (failed > 0) process.exitCode = 1;
 }
 
 main().catch((err: unknown) => {

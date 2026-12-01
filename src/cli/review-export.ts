@@ -1,6 +1,6 @@
 import { writeFile, mkdir } from 'fs/promises';
 import { dirname } from 'path';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { createReviewQueue } from '../review-queue/ReviewQueue';
 import type { QueueItem } from '../review-queue/types';
 
@@ -39,7 +39,7 @@ async function main(): Promise<void> {
     process.env['EXPORT_PATH'] ??
     `data/exports/reviewed-${new Date().toISOString().slice(0, 10)}.json`;
 
-  const db = new Database(dbPath);
+  const db = openReviewDatabase(dbPath);
   const queue = createReviewQueue({ db });
 
   const reviewed = await queue.exportReviewed();

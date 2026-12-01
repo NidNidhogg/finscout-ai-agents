@@ -1,3 +1,4 @@
+import { fetchPublicUrl } from './publicHttp';
 const URL_RESOLVE_TIMEOUT_MS = 8_000;
 const TRACKING_PARAM = /^(utm_|fbclid$|gclid$|mc_eid$|ref$)/;
 
@@ -26,13 +27,12 @@ export function stripTrackingParams(rawUrl: string): string {
 export async function resolveCanonicalUrl(raw: string): Promise<string | null> {
   const url = addScheme(raw);
   try {
-    const resp = await fetch(url, {
+    const resp = await fetchPublicUrl(url, {
       method: 'HEAD',
-      redirect: 'follow',
-      signal: AbortSignal.timeout(URL_RESOLVE_TIMEOUT_MS),
+      timeoutMs: URL_RESOLVE_TIMEOUT_MS,
     });
-    if (resp.status === 405) return stripTrackingParams(url); // live but HEAD blocked
-    if (!resp.ok) return null;
+    if (resp.status === 405) return stripTrackingParams(resp.url); // live but HEAD blocked
+    if (resp.status < 200 || resp.status >= 300) return null;
     return stripTrackingParams(resp.url);
   } catch {
     return null; // timeout, ECONNREFUSED, DNS NXDOMAIN, etc.

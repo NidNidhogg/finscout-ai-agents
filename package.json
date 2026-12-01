@@ -12,6 +12,7 @@
     "scout": "ts-node src/cli/fetch-defillama.ts && ts-node src/cli/fetch-funding.ts && ts-node src/cli/enrich-pending.ts && npm run export",
     "scout:full": "ts-node src/cli/fetch-defillama.ts && ts-node src/cli/fetch-funding.ts && ts-node src/cli/enrich-pending.ts && ts-node src/cli/generate-outreach.ts && npm run export",
     "review": "ts-node src/cli/review-outreach.ts",
+    "providers:doctor": "ts-node src/cli/providers-doctor.ts",
     "export": "ts-node src/cli/export-all-leads.ts"
   },
   "dependencies": {
@@ -23,6 +24,8 @@
     "dotenv": "^17.3.1",
     "enquirer": "^2.4.1",
     "express": "^4.21.1",
+    "https-proxy-agent": "^7.0.6",
+    "proxy-from-env": "^2.1.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -32,6 +35,7 @@
     "@types/express": "^4.17.21",
     "@types/jest": "^30.0.0",
     "@types/node": "^25.5.0",
+    "@types/proxy-from-env": "^1.0.4",
     "@typescript-eslint/eslint-plugin": "^8.58.2",
     "@typescript-eslint/parser": "^8.58.2",
     "eslint": "^10.2.0",

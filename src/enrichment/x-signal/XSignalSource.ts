@@ -16,6 +16,7 @@ export interface Tweet {
   authorHandle: string;
   authorBio?: string;
   authorProfileUrl?: string;
+  mentionedUsers?: Array<{ handle: string; profileUrl?: string }>;
   postedAt: string;
 }
 

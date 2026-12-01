@@ -2,6 +2,8 @@
 
 Architecture documents and decision records for FinScout modules.
 
+Write all Markdown files in this repository in English.
+
 ## Structure
 
 - **Architecture documents** describe the design of a feature or subsystem that spans multiple modules. They live directly in this directory (e.g., `discovery-architecture.md`).

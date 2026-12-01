@@ -11,7 +11,7 @@
  */
 
 import 'dotenv/config';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import type { EnrichedProfile, ReviewAnnotation } from '../schema/enrichedProfile';
 
 // ── Config ─────────────────────────────────────────────────────────────────────
@@ -183,9 +183,9 @@ function renderRecent(items: DiscardedItem[]): void {
 // ── Main ───────────────────────────────────────────────────────────────────────
 
 function main(): void {
-  let db: InstanceType<typeof Database>;
+  let db: ReturnType<typeof openReviewDatabase>;
   try {
-    db = new Database(DB_PATH, { readonly: true });
+    db = openReviewDatabase(DB_PATH, { readonly: true });
   } catch {
     console.error(`[audit-discards] Cannot open database at "${DB_PATH}". Does the file exist?`);
     process.exit(1);

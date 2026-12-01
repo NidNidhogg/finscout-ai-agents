@@ -3,7 +3,7 @@
  * Fetches reviewed diamond records, runs deep-crawl Firecrawl on those with a websiteUrl,
  * prints raw results per page, then merges the enriched data back into the DB.
  */
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { createReviewQueue } from '../review-queue/ReviewQueue';
 import { FirecrawlFetcher } from '../enrichment/website/FirecrawlFetcher';
 import { createWebsiteEnricher } from '../enrichment/EnrichmentEngine';
@@ -29,7 +29,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const db = new Database(DB_PATH);
+  const db = openReviewDatabase(DB_PATH);
   const queue = createReviewQueue({ db });
 
   const allReviewed = await queue.exportReviewed();
