@@ -104,6 +104,15 @@ test('excludes credentials from model context', async () => {
   expect(generate.mock.calls[0][0]).not.toContain('must-not-send');
 });
 
+test('rejects creation of a new symlink', async () => {
+  propose([
+    'diff --git a/link b/link', 'new file mode 120000',
+    '--- /dev/null', '+++ b/link', '@@ -0,0 +1 @@', '+../outside', '',
+  ].join('\n'));
+  await expect(applyCodexPatch(root, 'failure')).rejects.toThrow('regular text files');
+  expect(git('status', '--porcelain')).toBe('');
+});
+
 test.each(['', 'not a diff', 'diff --git a/x b/y\nrename from x\nrename to y\n'])(
   'rejects an unusable proposal without changing the source', async (patch) => {
     propose(patch);
