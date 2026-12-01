@@ -15,9 +15,12 @@
 import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'node:crypto';
 import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enrichedProfile';
-import { AgentExecutionHarness, NO_SIGNALS_SENTINEL } from '../agent/AgentExecutionHarness';
+import {
+  AgentExecutionHarness, NO_SIGNALS_SENTINEL, QueueItemUnavailableError, RunOwnershipLostError,
+} from '../agent/AgentExecutionHarness';
 import type { RunContext } from '../agent/AgentExecutionHarness';
 import { lintDraft } from '../services/draft-linter';
 import { getAIModel, getAIProvider } from '../config/ai-provider';
@@ -226,6 +229,7 @@ async function main(): Promise<void> {
   const drafts: EmailDraft[] = [];
   let discarded = 0;
   let failed = 0;
+  let skipped = 0;
   let totalCostUsd = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -279,9 +283,14 @@ async function main(): Promise<void> {
           { subject: record.draftSubject ?? '', body: record.draftBody ?? '' },
           profile,
         );
-        db.prepare<[number, string, string], void>(
-          'UPDATE queue_items SET draft_score = ?, draft_violations_json = ? WHERE id = ?',
-        ).run(lint.score, JSON.stringify(lint.violations), row.id);
+        const saved = db.prepare(
+          "UPDATE queue_items SET draft_score = ?, draft_violations_json = ? WHERE id = ? AND status = 'drafted' AND agent_run_id = ?",
+        ).run(lint.score, JSON.stringify(lint.violations), row.id, record.id);
+        if (saved.changes === 0) {
+          console.log('result superseded before export — skipped');
+          skipped++;
+          continue;
+        }
         drafts.push({
           profileId: row.id,
           companyName: profile.company.name,
@@ -310,14 +319,12 @@ async function main(): Promise<void> {
         }
       }
     } catch (err: unknown) {
+      if (err instanceof QueueItemUnavailableError || err instanceof RunOwnershipLostError) {
+        console.log('claimed elsewhere or superseded — skipped');
+        skipped++;
+        continue;
+      }
       console.log(`FAILED: ${err instanceof Error ? err.message : String(err)}`);
-      // Safety-net: if the harness threw before its own catch block could execute
-      // (e.g. an error between SET agent-running and the harness try block), force
-      // the item back to 'reviewed' so it is not orphaned in 'agent-running'.
-      // The AND guard makes this a no-op when the harness already rolled back.
-      db.prepare<[string], void>(
-        "UPDATE queue_items SET status = 'reviewed' WHERE id = ? AND status = 'agent-running'",
-      ).run(row.id);
       failed++;
       if (err instanceof CodexError) break;
     }
@@ -326,8 +333,8 @@ async function main(): Promise<void> {
   fs.mkdirSync(EXPORTS_DIR, { recursive: true });
   const ts = new Date().toISOString().replace(/T/, ' ').replace(/\..+/, '');
   const fileTs = ts.replace(/[ :]/g, '-');
-  const outPath = path.join(EXPORTS_DIR, `outreach-drafts-${fileTs}.md`);
-  fs.writeFileSync(outPath, renderMarkdown(drafts, ts), 'utf-8');
+  const outPath = path.join(EXPORTS_DIR, `outreach-drafts-${fileTs}-${randomUUID()}.md`);
+  fs.writeFileSync(outPath, renderMarkdown(drafts, ts), { encoding: 'utf-8', flag: 'wx' });
 
   console.log(`\n[generate-outreach] ${drafts.length} draft(s) written → ${outPath}`);
   if (totalCostUsd > 0) {
@@ -341,6 +348,8 @@ async function main(): Promise<void> {
     console.log(`[generate-outreach] ${discarded} discarded (agent found no technical signals).`);
   if (failed > 0)
     console.log(`[generate-outreach] ${failed} failed (agent error — status rolled back to reviewed).`);
+  if (skipped > 0)
+    console.log(`[generate-outreach] ${skipped} skipped (claimed elsewhere or superseded).`);
   if (PROVIDER === 'codex') {
     console.log('[generate-outreach] ChatGPT subscription · ' +
       totalInputTokens + '+' + totalOutputTokens + ' tokens · monetary cost unavailable');

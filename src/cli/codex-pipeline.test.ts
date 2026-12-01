@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -21,6 +21,7 @@ beforeEach(async () => {
     'const args = process.argv.slice(2);',
     'if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }',
     'const prompt = fs.readFileSync(0, "utf8");',
+    'if (process.env.MODEL_TRACE) fs.appendFileSync(process.env.MODEL_TRACE,"generate\\n");',
     'const file = args[args.indexOf("--output-last-message") + 1];',
     'if (process.env.FAKE_CODEX_QUOTA) { console.error("429 quota exceeded"); process.exit(1); }',
     'const value = prompt.startsWith("Extract founder")',
@@ -131,4 +132,67 @@ test('a founder quota failure retains fresh crawl evidence and retry reuses it',
   const retry = runCLI('enrich-pending');
   expect({ status: retry.status, stderr: retry.stderr }).toEqual({ status: 0, stderr: '' });
   expect(db.prepare('SELECT status FROM queue_items').pluck().get()).toBe('reviewed');
+}, 30_000);
+
+test('two normal generation CLIs selecting the same lead call the model once and retain their exports', async () => {
+  const profile = JSON.parse(db.prepare('SELECT profile_json FROM queue_items').pluck().get() as string);
+  profile.team.founders = [{ name: 'Alice Example', role: 'co-founder and CTO' }];
+  db.prepare("UPDATE queue_items SET status = 'reviewed', profile_json = ?").run(JSON.stringify(profile));
+  const barrier = path.join(directory, 'barrier.cjs');
+  writeFileSync(barrier, [
+    'const fs = require("node:fs");',
+    'const SystemDate = Date;',
+    'global.Date = class extends SystemDate {',
+    ' constructor(...args) { super(...(args.length ? args : [process.env.FIXED_EXPORT_DATE])); }',
+    '};',
+    'const Database = require(' + JSON.stringify(require.resolve('better-sqlite3')) + ');',
+    'const original = Database.prototype.prepare;',
+    'Database.prototype.prepare = function(sql,...args) {',
+    ' const stmt = original.call(this,sql,...args);',
+    ' if (sql.includes("FROM queue_items WHERE status = \'reviewed\'")) {',
+    '  const all = stmt.all;',
+    '  stmt.all = function(...params) {',
+    '   const result = all.apply(this,params);',
+    '   const directory = process.env.BARRIER_DIR;',
+    '   fs.writeFileSync(directory+"/selected-"+process.pid,"");',
+    '   const deadline = Date.now()+10000;',
+    '   while (fs.readdirSync(directory).filter(name=>name.startsWith("selected-")).length<2) {',
+    '    if (Date.now()>deadline) throw new Error("CLI selection barrier timed out");',
+    '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);',
+    '   }',
+    '   return result;',
+    '  };',
+    ' }',
+    ' return stmt;',
+    '};',
+  ].join('\n'));
+  environment.NODE_OPTIONS = '--require=' + barrier;
+  environment.BARRIER_DIR = directory;
+  // Both workers export at the same timestamp, exercising filename collisions.
+  environment.FIXED_EXPORT_DATE = new Date().toISOString();
+  environment.MODEL_TRACE = path.join(directory, 'model-calls.txt');
+  const run = () => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [
+      '-r', require.resolve('ts-node/register'), path.join(root, 'src/cli/generate-outreach.ts'),
+    ], { cwd: directory, env: environment, timeout: 25_000 });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (data: Buffer) => { stdout += data.toString(); });
+    child.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+  const results = await Promise.all([run(), run()]);
+  expect(results.map(({ status, stderr }) => ({ status, stderr })))
+    .toEqual([{ status: 0, stderr: '' }, { status: 0, stderr: '' }]);
+  expect(results.some((result) => result.stdout.includes('claimed elsewhere or superseded'))).toBe(true);
+  expect(readFileSync(environment.MODEL_TRACE!, 'utf8')).toBe('generate\n');
+  expect(db.prepare('SELECT count(*) FROM agent_runs').pluck().get()).toBe(1);
+  expect(db.prepare('SELECT status, agent_run_token FROM queue_items').get())
+    .toEqual({ status: 'drafted', agent_run_token: null });
+  const exports = path.join(directory, 'data/exports');
+  const files = readdirSync(exports).filter((file) => file.endsWith('.md'));
+  expect(files).toHaveLength(2);
+  expect(files.some((file) => readFileSync(path.join(exports, file), 'utf8').includes('Your docs describe Solidity.')))
+    .toBe(true);
 }, 30_000);
