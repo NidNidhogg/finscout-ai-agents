@@ -1,10 +1,3 @@
-# ============================================================================
-# orchestrator.yml — iDECP Self-Healing CI Pipeline
-# Manifesto Reference: §6.4
-#
-# !! TEMPLATE — Customize the setup steps for your project stack. !!
-# ============================================================================
-
 name: iDECP Orchestrator Pipeline
 
 on:
@@ -17,119 +10,118 @@ on:
       - main
       - develop
 
-# Prevent concurrent healing on same branch
+permissions:
+  contents: read
+
 concurrency:
   group: orchestrator-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  AGENT_CLI: claude
-  MAX_RETRIES: 3
-  HEAL_TIMEOUT: 60
-
 jobs:
+  # Keep the existing job ID so required branch checks keep their identity.
   orchestrate:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      quality-outcome: ${{ steps.quality.outcome }}
 
     steps:
-      # ── Checkout ──────────────────────────────────────────────────────
-      - name: Checkout
+      - name: Checkout tested commit
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # Full history for git diff
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      # ── Setup Execution Environment ───────────────────────────────────
-      # !! CUSTOMIZE: Uncomment and edit for your stack !!
-
-      # Python:
-      # - name: Set up Python
-      #   uses: actions/setup-python@v5
-      #   with:
-      #     python-version: '3.12'
-      # - name: Install dependencies
-      #   run: pip install -r requirements.txt
-
-      # Rust:
-      # - name: Set up Rust
-      #   uses: dtolnay/rust-toolchain@stable
-      #   with:
-      #     components: clippy, rustfmt
-      # - name: Cache cargo
-      #   uses: actions/cache@v4
-      #   with:
-      #     path: ~/.cargo
-      #     key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      # TypeScript:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
           cache: 'npm'
+
       - name: Install dependencies
         run: npm ci
 
-      # Solidity:
-      # - name: Set up Foundry
-      #   uses: foundry-rs/foundry-toolchain@v1
-
-      # ── Install Claude CLI ────────────────────────────────────────────
-      - name: Install Claude Code CLI
-        run: npm install -g @anthropic-ai/claude-code
-
-      # ── Self-Healing Pipeline ─────────────────────────────────────────
-      - name: Run Orchestrator Pipeline
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          AGENT_CLI: ${{ env.AGENT_CLI }}
+      - name: Run quality gates
+        id: quality
+        shell: bash
         run: |
-          chmod +x scripts/orchestrate.sh scripts/quality-gate.sh
-          
-          # Detect spec for this branch
-          BRANCH="${GITHUB_REF_NAME}"
-          FEATURE=$(echo "$BRANCH" | sed -E 's|^(feat\|fix)/||')
-          SPEC_PATH="specs/${FEATURE}/spec.md"
-          
-          if [[ -f "$SPEC_PATH" ]]; then
-            echo "Spec found: $SPEC_PATH"
-            ./scripts/orchestrate.sh "./scripts/quality-gate.sh" \
-              --max-retries "$MAX_RETRIES" \
-              --timeout "$HEAL_TIMEOUT" \
-              --spec-ref "$SPEC_PATH"
-          else
-            echo "No spec found for feature: $FEATURE"
-            ./scripts/orchestrate.sh "./scripts/quality-gate.sh" \
-              --max-retries "$MAX_RETRIES" \
-              --timeout "$HEAL_TIMEOUT"
-          fi
+          set -o pipefail
+          bash scripts/quality-gate.sh 2>&1 | tee "${{ runner.temp }}/quality-gate.log"
 
-      # ── Upload Escalation Reports (on failure) ───────────────────────
-      - name: Upload Healing Failure Reports
-        if: failure()
+      - name: Upload original check output
+        if: always() && steps.quality.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: heal-failures-${{ github.sha }}
-          path: .claude/heal-failures/
+          name: quality-gate-${{ github.sha }}
+          path: ${{ runner.temp }}/quality-gate.log
+          if-no-files-found: ignore
           retention-days: 30
 
-      # ── Comment on PR (on failure) ───────────────────────────────────
-      - name: Comment Escalation on PR
-        if: failure() && github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+  suggest-fix:
+    needs: orchestrate
+    if: >-
+      ${{ always() &&
+          needs.orchestrate.outputs.quality-outcome == 'failure' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+
+    steps:
+      - name: Check suggestion credentials
+        id: credentials
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [[ -n "$ANTHROPIC_API_KEY" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Patch suggestion skipped because ANTHROPIC_API_KEY is unavailable."
+          fi
+
+      - name: Checkout failed commit
+        if: steps.credentials.outputs.available == 'true'
+        uses: actions/checkout@v4
         with:
-          script: |
-            const fs = require('fs');
-            // `glob` is already injected by actions/github-script (@actions/glob API).
-            const globber = await glob.create('.claude/heal-failures/*.md');
-            const reports = await globber.glob();
-            if (reports.length === 0) return;
-            
-            const body = reports.map(f => fs.readFileSync(f, 'utf8')).join('\n---\n');
-            
-            await github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `## 🚨 Self-Healing Failed\n\nThe orchestrator pipeline exhausted all healing attempts.\n\n<details>\n<summary>Escalation Report</summary>\n\n${body}\n\n</details>\n\n**Action required:** Visionary must classify per §9.1 and respond.`
-            });
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.credentials.outputs.available == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: steps.credentials.outputs.available == 'true'
+        run: npm ci
+
+      - name: Install Claude Code CLI
+        if: steps.credentials.outputs.available == 'true'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Prepare suggested patch
+        if: steps.credentials.outputs.available == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENT_CLI: claude
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          spec_path="specs/${BRANCH#*/}/spec.md"
+          options=(--suggest-only --max-retries 3 --timeout 60)
+          if [[ -f "$spec_path" ]]; then
+            options+=(--spec-ref "$spec_path")
+          fi
+          bash scripts/orchestrate.sh "bash scripts/quality-gate.sh" "${options[@]}"
+
+      - name: Upload suggested patch and report
+        if: always() && steps.credentials.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: suggested-fix-${{ github.sha }}
+          path: .claude/heal-failures/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 30

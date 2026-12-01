@@ -74,6 +74,31 @@ describe('ConcreteXApiClient', () => {
     jest.restoreAllMocks();
   });
 
+  it('expands only users mentioned in each post and keeps their profile URLs separate from the author', async () => {
+    const response = makeXApiResponse();
+    const spy = mockFetchOk({
+      data: [
+        { ...response.data[0], entities: { mentions: [{ username: 'Target' }] } },
+        { ...response.data[0], id: 'other-post' },
+      ],
+      includes: { users: [
+        ...response.includes.users,
+        {
+          id: 'target-user', username: 'Target',
+          entities: { url: { urls: [{ expanded_url: 'https://target.example' }] } },
+        },
+        { id: 'unrelated-user', username: 'Unrelated' },
+      ] },
+    });
+    const tweets = await client.searchRecentTweets({ query: 'funding' });
+    expect(tweets[0].authorProfileUrl).toBe('https://acmedefi.io');
+    expect(tweets[0].mentionedUsers).toEqual([{ handle: '@Target', profileUrl: 'https://target.example' }]);
+    expect(tweets[1].mentionedUsers).toEqual([]);
+    const query = new URL(String(spy.mock.calls[0][0])).searchParams;
+    expect(query.get('expansions')).toContain('entities.mentions.username');
+    expect(query.get('tweet.fields')).toContain('entities');
+  });
+
   // ── AC-X1: calls X API with correct Authorization header ─────────────────
 
   describe('AC-X1: searchRecentTweets() calls X API with Bearer token', () => {

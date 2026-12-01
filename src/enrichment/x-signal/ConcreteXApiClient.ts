@@ -11,6 +11,7 @@ interface XApiTweet {
   text: string;
   author_id: string;
   created_at: string;
+  entities?: { mentions?: Array<{ username: string }> };
 }
 
 interface XApiUrlEntity {
@@ -51,8 +52,8 @@ export class ConcreteXApiClient implements XApiClient {
   async searchRecentTweets(params: SearchParams): Promise<Tweet[]> {
     const qs = new URLSearchParams({
       query: params.query,
-      'tweet.fields': 'created_at,author_id',
-      expansions: 'author_id',
+      'tweet.fields': 'created_at,author_id,entities',
+      expansions: 'author_id,entities.mentions.username',
       'user.fields': 'username,description,url,entities,public_metrics',
     });
 
@@ -101,6 +102,14 @@ export class ConcreteXApiClient implements XApiClient {
         authorHandle: user ? `@${user.username}` : '@unknown',
         authorBio: user?.description,
         authorProfileUrl: authorProfileUrl || undefined,
+        mentionedUsers: (tweet.entities?.mentions ?? []).map((mention) => {
+          const mentioned = users.find((candidate) =>
+            candidate.username.toLowerCase() === mention.username.toLowerCase());
+          return {
+            handle: `@${mention.username}`,
+            profileUrl: mentioned?.entities?.url?.urls?.[0]?.expanded_url,
+          };
+        }),
         postedAt: tweet.created_at,
       };
     });

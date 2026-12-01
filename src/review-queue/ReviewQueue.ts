@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { initializeReviewDatabase } from './database';
 import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enrichedProfile';
 import type { EnrichedProfile, ReviewAnnotation } from '../schema/enrichedProfile';
 import { calculateDoDMetrics } from './DoDMetrics';
@@ -19,16 +20,7 @@ interface Row {
 }
 
 export function createReviewQueue({ db }: { db: Database.Database }) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS queue_items (
-      id            TEXT PRIMARY KEY,
-      profile_json  TEXT NOT NULL,
-      status        TEXT NOT NULL DEFAULT 'pending',
-      enqueued_at   TEXT NOT NULL,
-      reviewed_at   TEXT,
-      annotation_json TEXT
-    )
-  `);
+  initializeReviewDatabase(db);
 
   function rowToItem(row: Row): QueueItem {
     return {

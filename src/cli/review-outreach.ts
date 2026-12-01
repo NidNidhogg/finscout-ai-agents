@@ -17,7 +17,8 @@ import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
+import type Database from 'better-sqlite3';
 import { prompt } from 'enquirer';
 import { EnrichedProfileSchema } from '../schema/enrichedProfile';
 import type { ReviewAnnotation } from '../schema/enrichedProfile';
@@ -194,7 +195,7 @@ function runEditor(db: Database.Database, item: DraftedItem): { subject: string;
 async function main(): Promise<void> {
   let db: Database.Database;
   try {
-    db = new Database(DB_PATH);
+    db = openReviewDatabase(DB_PATH);
   } catch {
     console.error(`[review-outreach] Cannot open "${DB_PATH}". Run a fetch/inject script first.`);
     process.exit(1);

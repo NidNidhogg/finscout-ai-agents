@@ -1,5 +1,9 @@
 # FinScout — Engineering Roadmap
 
+The implementation plan covers the December 2026 code review, queue recovery, and subscription-based AI providers. [Implementation plan](docs/implementation-plan.md)
+
+ChatGPT / Codex is the first subscription integration. Founder extraction, draft generation, and interactive review have passed a live trial using the owner's subscription and a temporary database with cached synthetic evidence.
+
 ---
 
 ## Phase 1 — Module A + Module C: Discovery, Enrichment & Outreach

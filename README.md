@@ -2,7 +2,7 @@
 
 Autonomous four-stage sales pipeline for iDECP's Web3/DeFi outbound. Ingests live funding signals from X and on-chain protocol data, enriches company profiles via deep website crawl, generates precision cold outreach under the Baron Sever persona, and presents drafts for human approval via an interactive HITL CLI.
 
-**v1.1 · Module A + Module C (Operational) · 386 tests · 0 errors**
+**v1.1 · Module A + Module C (Operational) · 501 tests · 0 errors**
 
 ---
 
@@ -12,19 +12,25 @@ Autonomous four-stage sales pipeline for iDECP's Web3/DeFi outbound. Ingests liv
 npm run scout
 ```
 
-`scout` is the headless MVA orchestrator — safe for unattended and cron execution. It chains five pipeline stages with `&&` — if any stage exits non-zero the chain halts immediately, preventing downstream API waste. No interactive prompts are issued. On successful completion, a dated snapshot and master Excel workbook are generated automatically.
+`scout` collects leads, enriches profiles, and exports them. Use `npm run scout:full` to include draft generation. Both commands run without interactive prompts and chain their stages with `&&`: a failed stage stops the pipeline. On successful completion, a dated snapshot and master Excel workbook are generated automatically.
 
-Equivalent to:
+`scout:full` is equivalent to:
 
 ```bash
 npx ts-node src/cli/fetch-defillama.ts    # Stage 1a — DeFiLlama: on-chain protocol signals
 npx ts-node src/cli/fetch-funding.ts      # Stage 1b — X-Radar: ingest Web3/DeFi funding signals
 npx ts-node src/cli/enrich-pending.ts     # Stage 2  — Firecrawl deep-crawl + ICP scoring
-npx ts-node src/cli/generate-outreach.ts  # Stage 3  — Baron Sever outreach drafts via Gemini
+npx ts-node src/cli/generate-outreach.ts  # Stage 3  — drafts via the selected AI provider
 npx ts-node src/cli/export-all-leads.ts   # Stage 4  — Excel export (auto): snapshot + master workbook
 ```
 
 Run `npm run review` in a separate interactive terminal to step through drafted outreach for HITL approval.
+
+Every writable queue command initializes the SQLite schema and applies versioned migrations, including when the database's parent directory does not exist. Existing drafts and usage records are preserved. Explicitly read-only reporting commands leave the database untouched.
+
+Canonical URL checks and aggregator downloads accept only public HTTP(S) destinations. Every redirect is checked, DNS addresses are pinned for the connection, and TLS hostname verification remains enabled, including through environment-configured proxies. Downloads are limited to 2 MiB and ten redirects.
+
+Investor posts retain the investor as the source author. Company handles come from explicit target mentions; company websites for these posts come from the mentioned company's expanded X profile. A lead with only a fund website keeps its company website empty. Collection deduplicates by source post, company website, or company handle.
 
 ---
 
@@ -76,6 +82,28 @@ DefiLlama API ──►  URL Normalizer  ─────────────
 ---
 
 ## Required Environment Variables
+
+Set `AI_PROVIDER=codex` to use the ChatGPT subscription through the official Codex
+CLI. Sign in with `codex login`, then run `AI_PROVIDER=codex npm run providers:doctor`
+to check the configured tasks. `AI_PROVIDER=codex npm run scout:full` selects Codex
+for founder extraction and draft generation. Website crawling and X ingestion use
+their own service credentials.
+
+| Setting | Behavior |
+|---|---|
+| `AI_PROVIDER` | `gemini` by default, or `codex` for ChatGPT authentication |
+| `FOUNDERS_PROVIDER` | Overrides the provider for founder extraction |
+| `OUTREACH_PROVIDER` | Overrides the provider for research and draft generation |
+| `CODEX_MODEL` | Optional model ID. When omitted, the CLI selects its default and runs are labelled `codex-default`. |
+| `FINSCOUT_CODEX_HOME` | Optional writable Codex state directory containing an existing ChatGPT login |
+| `CODEX_BIN` | Optional path to the Codex executable |
+
+Codex requests enforce ChatGPT authentication. The CLI receives structured tasks,
+and FinScout executes website and X tool requests. Cached website evidence can
+be processed without fresh external requests. Authentication and quota failures
+preserve queued work for retry. Subscription runs record token usage and billing
+source, with monetary cost marked as unknown through `cost_usd_known = 0`.
+API keys and additional providers are selected explicitly.
 
 | Variable | Stage | Notes |
 |---|---|---|
@@ -244,7 +272,8 @@ Reads all `reviewed` queue items. For each with extractable technical signals, g
 npx ts-node src/cli/generate-outreach.ts
 ```
 
-**Requires:** `GEMINI_API_KEY`
+**Requires:** a ChatGPT login when `AI_PROVIDER=codex`, or `GEMINI_API_KEY` for
+Gemini. New website and X research require the corresponding service credentials.
 
 ```
 [generate-outreach] Found 2 reviewed profile(s). Drafting…
@@ -444,8 +473,23 @@ npx ts-node src/cli/review-export.ts
 
 ```bash
 npm run lint   # 0 errors required
-npm run test   # 386 / 386 required
+npm run test   # all tests must pass
 npm run build  # tsc clean required
 ```
 
-No test makes a live network call or writes to disk. All I/O is mocked at module boundaries via `jest.spyOn(global, 'fetch')` (HTTP) and `:memory:` SQLite databases.
+CI runs the quality gates against the checked-out commit without AI credentials.
+After a failure, a separate optional job can prepare a patch when
+`ANTHROPIC_API_KEY` is configured. Download the `suggested-fix-<sha>` artifact,
+review and apply the patch on a development branch, then commit it for a new CI
+run. The original check keeps its failed status.
+
+Use `bash scripts/orchestrate.sh "bash scripts/quality-gate.sh" --suggest-only`
+to prepare the same patch locally while preserving the original command's exit
+code. The default local healing mode still commits a successful fix.
+
+Codex patch generation is deferred to the separate `feat/codex-ci-patches` draft
+PR while native coding sandbox validation is pending. Subscription-based founder
+extraction and outreach use the provider settings documented above.
+
+Tests use mocked HTTP responses and in-memory SQLite databases. Orchestrator
+regression tests use disposable local Git repositories and stub CLI executables.

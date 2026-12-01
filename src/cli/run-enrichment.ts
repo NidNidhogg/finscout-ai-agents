@@ -1,6 +1,6 @@
 import { readFile, mkdir } from 'fs/promises';
 import { join, dirname } from 'path';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { resolveFingerprint } from '../fingerprint/resolveFingerprint';
 import { ConcreteXApiClient } from '../enrichment/x-signal/ConcreteXApiClient';
 import { ConcreteCompanyResolver } from '../enrichment/x-signal/ConcreteCompanyResolver';
@@ -68,7 +68,7 @@ export async function runEnrichment(config: EnrichmentCliConfig): Promise<void> 
 
   // Storage
   await mkdir(dirname(config.dbPath), { recursive: true });
-  const db = new Database(config.dbPath);
+  const db = openReviewDatabase(config.dbPath);
   const queue = createReviewQueue({ db });
 
   // Run

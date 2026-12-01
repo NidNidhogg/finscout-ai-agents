@@ -15,7 +15,7 @@ import 'dotenv/config';
 import { randomUUID } from 'crypto';
 import { mkdir } from 'fs/promises';
 import { dirname } from 'path';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema } from '../schema/enrichedProfile';
 import type { EnrichedProfile } from '../schema/enrichedProfile';
 import { createReviewQueue } from '../review-queue/ReviewQueue';
@@ -95,7 +95,7 @@ function buildSeedProfile(name: string, websiteUrl?: string): EnrichedProfile {
 
 async function main(): Promise<void> {
   await mkdir(dirname(DB_PATH), { recursive: true });
-  const db = new Database(DB_PATH);
+  const db = openReviewDatabase(DB_PATH);
   const queue = createReviewQueue({ db });
 
   const existingRows = db

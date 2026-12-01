@@ -16,7 +16,7 @@
 
 import 'dotenv/config';
 import { randomUUID } from 'crypto';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema } from '../schema/enrichedProfile';
 import type { EnrichedProfile, FundingStage } from '../schema/enrichedProfile';
 import { resolveCanonicalUrl } from '../utils/urlUtils';
@@ -306,7 +306,7 @@ async function main(): Promise<void> {
   }
 
   // Cross-run dedup: load all websiteUrls already in the queue
-  const db = new Database(DB_PATH);
+  const db = openReviewDatabase(DB_PATH);
   const existingUrls = new Set<string>(
     db
       .prepare<[], { url: string | null }>(

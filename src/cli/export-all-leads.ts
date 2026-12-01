@@ -19,7 +19,7 @@
 import 'dotenv/config';
 import path from 'path';
 import fs from 'fs';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import ExcelJS from 'exceljs';
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -242,7 +242,7 @@ function countTier(rows: QueueRow[], tier: string): number {
 // ── Main ───────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  const db = new Database(DB_PATH);
+  const db = openReviewDatabase(DB_PATH);
 
   const rows = db
     .prepare<[], QueueRow>(`

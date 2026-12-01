@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { randomUUID } from 'crypto';
 import { mkdir } from 'fs/promises';
 import { dirname } from 'path';
@@ -119,7 +119,7 @@ function buildAnnotation(profileId: string, d: Diamond): ReviewAnnotation {
 
 async function main(): Promise<void> {
   await mkdir(dirname(DB_PATH), { recursive: true });
-  const db = new Database(DB_PATH);
+  const db = openReviewDatabase(DB_PATH);
   const queue = createReviewQueue({ db });
 
   console.log('[inject-diamonds] Injecting manually qualified leads...\n');

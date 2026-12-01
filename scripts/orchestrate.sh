@@ -14,6 +14,7 @@ MAX_RETRIES=3
 TIMEOUT=60
 SPEC_REF=""
 SCOPE_LOCK=""
+SUGGEST_ONLY=false
 HEAL_DIR=".claude/heal-failures"
 HEAL_LOG_DIR=".claude/heal-logs"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -57,14 +58,16 @@ Options:
   --spec-ref PATH     Path to relevant spec.md for context injection
   --timeout SECS      Per-attempt timeout for healing agent (default: 60)
   --scope-lock PATHS  Comma-separated dirs the healer may modify
+  --suggest-only      Save a patch and return the original command's exit code
 
 Environment:
   AGENT_CLI           Active executor: "claude" (default) or "gemini"
 
 Exit Codes:
-  0 — Command succeeded (possibly after healing)
-  1 — Healing exhausted, escalation created
+  0 — Command succeeded (possibly after healing in local mode)
+  1 — Healing exhausted in local mode, escalation created
   2 — Invalid arguments or missing dependencies
+  In --suggest-only mode, command failures retain their original exit code.
 EOF
     exit 2
 }
@@ -83,6 +86,7 @@ while [[ $# -gt 0 ]]; do
         --spec-ref)    SPEC_REF="$2";    shift 2 ;;
         --timeout)     TIMEOUT="$2";     shift 2 ;;
         --scope-lock)  SCOPE_LOCK="$2";  shift 2 ;;
+        --suggest-only) SUGGEST_ONLY=true; shift ;;
         -h|--help)     usage ;;
         *) echo -e "${RED}[orchestrator] Unknown option: $1${NC}"; usage ;;
     esac
@@ -96,8 +100,6 @@ check_dependencies() {
         exit 2
     fi
 }
-
-check_dependencies
 
 # ── Directory Setup ──────────────────────────────────────────────────────────
 mkdir -p "$HEAL_DIR" "$HEAL_LOG_DIR"
@@ -203,6 +205,14 @@ PROMPT
         done
     fi
 
+    if [[ "$SUGGEST_ONLY" == true ]]; then
+        cat >> "$prompt_file" <<PROMPT
+
+Prepare file changes for a reviewable patch. Leave commits, branches, and remotes
+for the reviewer.
+PROMPT
+    fi
+
     cat >> "$prompt_file" <<PROMPT
 
 INSTRUCTION: Fix the failing code. After making changes, run the following command to verify:
@@ -255,7 +265,7 @@ heal_attempt() {
     local agent_exit=0
     if [[ "$ACTIVE_AGENT" == "claude" ]]; then
         timeout "${TIMEOUT}s" "$ACTIVE_AGENT" -p "$(cat "$prompt_file")" \
-            --allowedTools bash,edit,read \
+            --allowedTools Bash,Edit,Read,Write \
             > "$HEAL_LOG_DIR/response_${TIMESTAMP}_attempt${attempt}.txt" 2>&1 || agent_exit=$?
     elif [[ "$ACTIVE_AGENT" == "gemini" ]]; then
         # Gemini CLI prompt mode (adjust flags as Gemini CLI evolves)
@@ -285,12 +295,13 @@ heal_attempt() {
         log_ok "Heal attempt $attempt SUCCEEDED."
         cat "$TMPDIR_HEAL/rerun_output_${attempt}.txt"
 
-        # Auto-commit the fix
-        local scope
-        scope=$(basename "$(pwd)")
-        git add -A
-        git commit -m "fix(${scope}): auto-heal [attempt ${attempt}/${MAX_RETRIES}] [executor:${ACTIVE_AGENT}]" \
-            --no-verify 2>/dev/null || true
+        if [[ "$SUGGEST_ONLY" == false ]]; then
+            local scope
+            scope=$(basename "$(pwd)")
+            git add -A
+            git commit -m "fix(${scope}): auto-heal [attempt ${attempt}/${MAX_RETRIES}] [executor:${ACTIVE_AGENT}]" \
+                --no-verify 2>/dev/null || true
+        fi
 
         return 0
     else
@@ -300,6 +311,34 @@ heal_attempt() {
         echo "$rerun_exit" > "$TMPDIR_HEAL/exit_code"
         return 1
     fi
+}
+
+# Capture tracked, staged, and new files without modifying the repository index.
+save_suggestion() {
+    local original_exit="$1"
+    local validation="$2"
+    local base_commit="$3"
+    local patch_file="$HEAL_DIR/suggestion_${TIMESTAMP}.patch"
+    local patch_index="$TMPDIR_HEAL/suggestion.index"
+
+    GIT_INDEX_FILE="$patch_index" git read-tree "$base_commit"
+    GIT_INDEX_FILE="$patch_index" git ls-files --cached --others --exclude-standard \
+        -z -- . ':!.claude' | \
+        GIT_INDEX_FILE="$patch_index" git add -A --pathspec-from-file=- --pathspec-file-nul
+    GIT_INDEX_FILE="$patch_index" git diff --cached --binary "$base_commit" > "$patch_file"
+
+    cat > "$HEAL_DIR/suggestion_${TIMESTAMP}.md" <<REPORT
+# Suggested CI Fix
+
+Base commit is \`$base_commit\`.
+The original command exited with code $original_exit.
+Candidate validation $validation.
+
+Apply the patch on a development branch, review the changes, and create a new
+commit. CI must validate that new commit before it can be merged.
+REPORT
+
+    log_info "Suggested patch saved to: $patch_file"
 }
 
 # ── Generate Escalation Report ───────────────────────────────────────────────
@@ -319,7 +358,7 @@ generate_escalation() {
 ## Original Error
 
 \`\`\`
-$(head -100 "$TMPDIR_HEAL/command_output.txt" 2>/dev/null || echo "No output captured")
+$(head -100 "$TMPDIR_HEAL/original_output.txt" 2>/dev/null || echo "No output captured")
 \`\`\`
 
 REPORT
@@ -366,7 +405,7 @@ FOOTER
     log_fail "Escalation report written to: $report_file"
 
     # Attempt to create GitHub Issue if gh CLI available
-    if command -v gh &>/dev/null; then
+    if [[ "$SUGGEST_ONLY" == false ]] && command -v gh &>/dev/null; then
         log_info "Creating GitHub Issue..."
         gh issue create \
             --title "[auto-heal-failed] $(basename "$(pwd)") — $TIMESTAMP" \
@@ -388,9 +427,24 @@ main() {
     log_info "═══════════════════════════════════════════════════"
 
     # First run
-    if run_command; then
+    local original_exit=0
+    run_command || original_exit=$?
+    if [[ "$original_exit" -eq 0 ]]; then
         log_ok "Command succeeded on first run."
         exit 0
+    fi
+
+    cp "$TMPDIR_HEAL/command_output.txt" "$TMPDIR_HEAL/original_output.txt"
+
+    # Successful checks need no agent. Missing agents retain the failure in CI.
+    if [[ "$SUGGEST_ONLY" == true ]] && ! command -v "$ACTIVE_AGENT" &>/dev/null; then
+        log_warn "'$ACTIVE_AGENT' CLI unavailable. Original exit code: $original_exit"
+        exit "$original_exit"
+    fi
+    check_dependencies
+    local original_commit=""
+    if [[ "$SUGGEST_ONLY" == true ]]; then
+        original_commit=$(git rev-parse HEAD)
     fi
 
     log_fail "Command failed. Entering self-healing loop."
@@ -398,6 +452,11 @@ main() {
     # Healing loop
     for attempt in $(seq 1 "$MAX_RETRIES"); do
         if heal_attempt "$attempt"; then
+            if [[ "$SUGGEST_ONLY" == true ]]; then
+                save_suggestion "$original_exit" "passed" "$original_commit"
+                log_fail "Original commit failed. Returning exit code $original_exit."
+                exit "$original_exit"
+            fi
             log_ok "═══════════════════════════════════════════════════"
             log_ok "  Pipeline recovered after $attempt healing attempt(s)."
             log_ok "═══════════════════════════════════════════════════"
@@ -412,6 +471,11 @@ main() {
     log_fail "═══════════════════════════════════════════════════"
 
     generate_escalation
+
+    if [[ "$SUGGEST_ONLY" == true ]]; then
+        save_suggestion "$original_exit" "failed" "$original_commit"
+        exit "$original_exit"
+    fi
 
     # Revert any partial heal changes
     log_warn "Reverting uncommitted heal attempts..."

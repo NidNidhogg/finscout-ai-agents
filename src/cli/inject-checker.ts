@@ -11,7 +11,7 @@ import 'dotenv/config';
 import { randomUUID } from 'crypto';
 import { mkdir } from 'fs/promises';
 import { dirname } from 'path';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enrichedProfile';
 import { createReviewQueue } from '../review-queue/ReviewQueue';
 import { scoreProfile } from '../sales-factory/scoreProfile';
@@ -127,7 +127,7 @@ async function main(): Promise<void> {
   const amount: number = amountUSD!;
 
   await mkdir(dirname(DB_PATH), { recursive: true });
-  const db = new Database(DB_PATH);
+  const db = openReviewDatabase(DB_PATH);
   const queue = createReviewQueue({ db }); // creates queue_items table if needed
 
   // Step 1: push as 'pending'
@@ -135,24 +135,6 @@ async function main(): Promise<void> {
 
   // Step 2: submitReview sets status → 'reviewed' and writes annotation_json
   await queue.submitReview(profileId, annotation);
-
-  // Step 3: ensure agent_runs schema (identical to AgentExecutionHarness.ensureSchema)
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS agent_runs (
-      id              TEXT PRIMARY KEY,
-      queue_item_id   TEXT NOT NULL,
-      status          TEXT NOT NULL DEFAULT 'running',
-      model           TEXT NOT NULL,
-      started_at      TEXT NOT NULL,
-      completed_at    TEXT,
-      iteration_count INTEGER NOT NULL DEFAULT 0,
-      history_json    TEXT NOT NULL DEFAULT '[]',
-      draft_subject   TEXT,
-      draft_body      TEXT,
-      error_message   TEXT,
-      FOREIGN KEY (queue_item_id) REFERENCES queue_items(id)
-    )
-  `);
 
   // Step 4: insert agent_runs with the pre-written draft
   const runId = randomUUID();

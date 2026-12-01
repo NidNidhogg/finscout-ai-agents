@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { prompt } from 'enquirer';
 import { createReviewQueue } from '../review-queue/ReviewQueue';
 import type { ReviewAnnotation, MissingEvidenceType, DowngradeReason } from '../schema/enrichedProfile';
@@ -28,7 +28,7 @@ async function main(): Promise<void> {
   const dbPath = process.env['REVIEW_DB_PATH'] ?? 'data/review-queue.db';
   const reviewedBy = process.env['REVIEWER_ID'] ?? 'unknown';
 
-  const db = new Database(dbPath);
+  const db = openReviewDatabase(dbPath);
   const queue = createReviewQueue({ db });
 
   const pending = await queue.listPending();

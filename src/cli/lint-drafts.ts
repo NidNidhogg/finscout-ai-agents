@@ -13,7 +13,7 @@
  */
 
 import 'dotenv/config';
-import Database from 'better-sqlite3';
+import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema } from '../schema/enrichedProfile';
 import { lintDraft } from '../services/draft-linter';
 
@@ -28,16 +28,7 @@ interface Row {
 }
 
 function main(): void {
-  const db = new Database(DB_PATH);
-
-  const cols = (db.prepare('PRAGMA table_info(queue_items)').all() as { name: string }[])
-    .map((c) => c.name);
-  if (!cols.includes('draft_score')) {
-    db.exec('ALTER TABLE queue_items ADD COLUMN draft_score REAL');
-  }
-  if (!cols.includes('draft_violations_json')) {
-    db.exec('ALTER TABLE queue_items ADD COLUMN draft_violations_json TEXT');
-  }
+  const db = openReviewDatabase(DB_PATH);
 
   const rows = db
     .prepare<[], Row>(`
