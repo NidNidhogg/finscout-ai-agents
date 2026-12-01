@@ -2,7 +2,7 @@
 
 Autonomous four-stage sales pipeline for iDECP's Web3/DeFi outbound. Ingests live funding signals from X and on-chain protocol data, enriches company profiles via deep website crawl, generates precision cold outreach under the Baron Sever persona, and presents drafts for human approval via an interactive HITL CLI.
 
-**v1.1 · Module A + Module C (Operational) · 502 tests · 0 errors**
+**v1.1 · Module A + Module C (Operational) · 501 tests · 0 errors**
 
 ---
 
@@ -487,10 +487,9 @@ Use `bash scripts/orchestrate.sh "bash scripts/quality-gate.sh" --suggest-only`
 to prepare the same patch locally while preserving the original command's exit
 code. The default local healing mode still commits a successful fix.
 
-Select `AGENT_CLI=codex` for patch generation with a ChatGPT login. Use
-`FINSCOUT_CODEX_HOME` when the login is stored in a separate state directory.
-This mode uses the CLI's native coding sandbox. The Cloud live trial currently
-stops at a socket-directory ownership or permission error in that sandbox.
+Codex patch generation is deferred to the separate `feat/codex-ci-patches` draft
+PR while native coding sandbox validation is pending. Subscription-based founder
+extraction and outreach use the provider settings documented above.
 
 Tests use mocked HTTP responses and in-memory SQLite databases. Orchestrator
 regression tests use disposable local Git repositories and stub CLI executables.

@@ -83,9 +83,9 @@ test('a successful command needs no agent or API key', () => {
   expect(suggestions()).toEqual([]);
 });
 
-test.each(['claude', 'codex'])('a validated %s suggestion keeps the original exit code and creates an applicable patch', (agent) => {
+test('a validated suggestion keeps the original exit code and creates an applicable patch', () => {
   const originalCommit = git('rev-parse', 'HEAD');
-  writeExecutable(agent, [
+  writeExecutable('claude', [
     'printf "called\\n" >> "$CALLS_FILE"',
     'printf "fixed\\n" > source.txt',
     'printf "new file\\n" > added.txt',
@@ -94,7 +94,7 @@ test.each(['claude', 'codex'])('a validated %s suggestion keeps the original exi
     '',
   ].join('\n'));
 
-  const result = runOrchestrator(['--suggest-only'], agent);
+  const result = runOrchestrator(['--suggest-only']);
 
   expect(result.error).toBeUndefined();
   expect(result.status).toBe(7);

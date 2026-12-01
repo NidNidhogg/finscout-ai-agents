@@ -61,8 +61,7 @@ Options:
   --suggest-only      Save a patch and return the original command's exit code
 
 Environment:
-  AGENT_CLI           Active executor: "claude" (default), "codex", or "gemini"
-  FINSCOUT_CODEX_HOME Optional Codex state directory containing a ChatGPT login
+  AGENT_CLI           Active executor: "claude" (default) or "gemini"
 
 Exit Codes:
   0 — Command succeeded (possibly after healing in local mode)
@@ -267,16 +266,6 @@ heal_attempt() {
     if [[ "$ACTIVE_AGENT" == "claude" ]]; then
         timeout "${TIMEOUT}s" "$ACTIVE_AGENT" -p "$(cat "$prompt_file")" \
             --allowedTools Bash,Edit,Read,Write \
-            > "$HEAL_LOG_DIR/response_${TIMESTAMP}_attempt${attempt}.txt" 2>&1 || agent_exit=$?
-    elif [[ "$ACTIVE_AGENT" == "codex" ]]; then
-        local -a codex_environment=(env -u OPENAI_API_KEY -u CODEX_API_KEY)
-        if [[ -n "${FINSCOUT_CODEX_HOME:-}" ]]; then
-            codex_environment+=("CODEX_HOME=$FINSCOUT_CODEX_HOME")
-        fi
-        timeout "${TIMEOUT}s" "${codex_environment[@]}" "$ACTIVE_AGENT" exec \
-            --ephemeral --ignore-user-config --sandbox workspace-write \
-            -c 'forced_login_method="chatgpt"' -c 'model_provider="openai"' \
-            --color never - < "$prompt_file" \
             > "$HEAL_LOG_DIR/response_${TIMESTAMP}_attempt${attempt}.txt" 2>&1 || agent_exit=$?
     elif [[ "$ACTIVE_AGENT" == "gemini" ]]; then
         # Gemini CLI prompt mode (adjust flags as Gemini CLI evolves)
