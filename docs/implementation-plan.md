@@ -39,7 +39,7 @@ Subscription runs record their provider, billing source, token counts, and unkno
 
 ## 2a. Deferred Codex patch generation
 
-The owner approved a separate draft PR on `feat/codex-ci-patches`. Base that PR on `feat/reliability-and-ai-providers` while PR #3 is open, then retarget it to `main` after PR #3 merges. The draft carries the Codex executor, its CLI configuration, and its regression coverage.
+The separate draft PR on `feat/codex-ci-patches` adds `AGENT_CLI=codex` to the patch orchestrator. It enforces ChatGPT login, removes OpenAI API-key variables from the child process, and supports `FINSCOUT_CODEX_HOME`. Regression coverage uses a stub Codex executable and verifies that the original check keeps its failing status while the saved patch applies. The branch is based on `feat/reliability-and-ai-providers`. Retarget the draft to `main` after PR #3 merges.
 
 The current Cloud runtime blocks native coding tools with `app-server socket directory must be a user-owned directory with mode 0700`. Even the model-free `codex sandbox linux --help` call reaches this error. Complete native coding validation in a working runtime before marking this follow-up ready.
 
