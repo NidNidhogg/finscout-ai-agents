@@ -2,7 +2,7 @@
 
 Autonomous four-stage sales pipeline for iDECP's Web3/DeFi outbound. Ingests live funding signals from X and on-chain protocol data, enriches company profiles via deep website crawl, generates precision cold outreach under the Baron Sever persona, and presents drafts for human approval via an interactive HITL CLI.
 
-**v1.1 · Module A + Module C (Operational) · 502 tests · 0 errors**
+**v1.1 · Module A + Module C (Operational) · 512 tests · 0 errors**
 
 ---
 
@@ -487,12 +487,20 @@ Use `bash scripts/orchestrate.sh "bash scripts/quality-gate.sh" --suggest-only`
 to prepare the same patch locally while preserving the original command's exit
 code. The default local healing mode still commits a successful fix.
 
-The draft Codex patch executor uses `AGENT_CLI=codex` with a ChatGPT login.
-Set `FINSCOUT_CODEX_HOME` when the login is stored in a separate state directory.
-It runs in the CLI's native coding sandbox with API-key authentication excluded.
-Native coding validation is pending because the Cloud live trial stops at an
-app-server socket-directory ownership or mode error. See implementation-plan
-stage 2a for the live acceptance criteria.
+Select `AGENT_CLI=codex` to generate a patch through the ChatGPT subscription.
+Run `npm ci` first. Set `FINSCOUT_CODEX_HOME` when the login is stored in a separate
+state directory, or `CODEX_BIN` to select the official CLI executable.
+
+FinScout sends the failure context and up to 64 KiB of eligible source text to
+Codex. Codex returns a structured Git diff. FinScout checks the proposed paths,
+enforces `--scope-lock`, validates the diff, and applies it with Git before running
+the original command again. Git metadata, credential files, and symlink paths are
+excluded. Use `--timeout 120` for a longer model request when needed.
+
+A live ChatGPT-authenticated trial fixed a failing Python function, saved an
+applicable patch, preserved the initial failure status, and passed the check on
+the new fixed commit. The executor uses the response-only Codex client with native
+CLI tools disabled. The Cloud runtime's native coding sandbox remains unavailable.
 
 Tests use mocked HTTP responses and in-memory SQLite databases. Orchestrator
 regression tests use disposable local Git repositories and stub CLI executables.

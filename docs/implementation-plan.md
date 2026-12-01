@@ -37,11 +37,13 @@ Subscription runs record their provider, billing source, token counts, and unkno
 
 **Acceptance criteria.** The installed client completes a request using ChatGPT authentication. One synthetic lead passes extraction, generation, and review through FinScout using the owner's subscription. The trial runs without Gemini or OpenAI API keys. Diagnostics identify the subscription. Record the results as the reference for additional providers.
 
-## 2a. Deferred Codex patch generation
+## 2a. Codex patch generation in PR #4
 
-The separate draft PR on `feat/codex-ci-patches` adds `AGENT_CLI=codex` to the patch orchestrator. It enforces ChatGPT login, removes OpenAI API-key variables from the child process, and supports `FINSCOUT_CODEX_HOME`. Regression coverage uses a stub Codex executable and verifies that the original check keeps its failing status while the saved patch applies. The branch is based on `feat/reliability-and-ai-providers`. Retarget the draft to `main` after PR #3 merges.
+PR #4 on `feat/codex-ci-patches` adds `AGENT_CLI=codex` to the patch orchestrator. It uses the existing response-only `CodexClient` with ChatGPT authentication enforced, OpenAI API-key variables removed, and native CLI tools disabled. FinScout supplies bounded source context and receives a structured unified diff. The host checks protected paths, symlinks, and the scope lock before validating and applying the diff with Git. Context is limited to 24 text files and 64 KiB. An insufficient context can leave the original failure available for manual review.
 
-The current Cloud runtime blocks native coding tools with `app-server socket directory must be a user-owned directory with mode 0700`. Even the model-free `codex sandbox linux --help` call reaches this error. Complete native coding validation in a working runtime before marking this follow-up ready.
+A live trial on December 1, 2026 fixed a Python function using the ChatGPT subscription. The original check returned 1 and suggestion mode retained that status. The generated patch applied to a fresh copy of the initial commit. The test file stayed unchanged, and the new fixed commit returned 0. Local validation passed 512 tests across 32 suites, the build, Bash syntax validation, and lint with 7 existing warnings.
+
+The native coding sandbox still fails in this Cloud runtime with `app-server socket directory must be a user-owned directory with mode 0700`. Patch generation now uses the structured-response path validated above. The branch is based on `feat/reliability-and-ai-providers`. Retarget PR #4 to `main` after PR #3 merges.
 
 **Acceptance criteria.** A real ChatGPT-authenticated Codex run prepares an applicable patch for a deliberately failing check. The original check keeps its failing status. Applying the patch and committing it produces a passing check on the new commit. API-key authentication is excluded from subscription mode.
 
