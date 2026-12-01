@@ -244,7 +244,12 @@ async function main(): Promise<void> {
             console.log(`\n    founders: ${names}`);
           }
         } catch (error) {
-          if (error instanceof CodexError) throw error;
+          if (error instanceof CodexError) {
+            // Retain successful crawling when subscription inference must be retried.
+            db.prepare('UPDATE queue_items SET profile_json = ? WHERE id = ?')
+              .run(JSON.stringify(finalProfile), row.id);
+            throw error;
+          }
           // Extraction failed — continue without founder data.
         }
       }

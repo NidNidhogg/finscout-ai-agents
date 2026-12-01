@@ -420,7 +420,8 @@ export async function main(dbPath = process.env['REVIEW_DB_PATH'] ?? 'data/revie
         continue;
       }
 
-      const thirdParty = isAuthorVC || !isFirstPerson;
+      // A founder may mention a backer in their bio while announcing their own round.
+      const thirdParty = isInvestingIn || !isFirstPerson || isAuthorTrustedVC(tweet.authorHandle);
       const resolved = await resolveFundingCompany(tweet, thirdParty, vcPortfolioName);
       if (!resolved) {
         skippedNoUrl++;

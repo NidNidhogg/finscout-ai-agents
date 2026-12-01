@@ -128,6 +128,17 @@ test('links a reporter target handle to its profile instead of the reporter webs
   });
 });
 
+test('keeps a first-party company announcement when its bio mentions a trusted backer', async () => {
+  announcements = [{
+    id: 'company-round', text: 'We raised $5M seed for our DeFi protocol, led by dragonfly.',
+    authorHandle: '@Alpha', authorBio: 'DeFi infrastructure backed by Dragonfly',
+    authorProfileUrl: 'https://alpha.example', postedAt: '2026-12-01T00:00:00.000Z',
+  }];
+  await main(filename);
+  expect(profiles()[0].company.xHandle).toBe('@Alpha');
+  expect(profiles()[0].company.websiteUrl).toBe('https://alpha.example');
+});
+
 test('does not reuse the fund website when it appears on the mentioned profile', async () => {
   announcements = [tweet('shared-site', 'Alpha')];
   announcements[0].mentionedUsers = [{ handle: '@Alpha', profileUrl: 'https://www.dragonfly.xyz/alpha' }];

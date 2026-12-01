@@ -43,7 +43,7 @@ Implemented on `feat/reliability-and-ai-providers` after the Codex live trial. C
 
 Canonical URL resolution and aggregator downloads share a public HTTP(S) transport. It checks all DNS answers and each redirect, pins the selected destination for direct and proxy connections, and retains TLS hostname verification. Regression checks cover internal addresses, encoded IPs, private redirects, DNS changes, size limits, and deadlines. A real HTTPS request to `https://example.com` returned 200 through the configured network environment.
 
-Investor ingestion preserves the source author and uses explicit company mentions and their expanded profile URLs for contacts. Company websites stay empty when only the fund's website is available. Two investments from one fund produce two leads; repeat imports preserve one lead per source or company. Normal CLI checks cover fresh collection and review of an old draft. The full suite contains 500 passing tests; the build and workflow validation pass. ESLint reports 7 existing warnings.
+Investor ingestion preserves the source author and uses explicit company mentions and their expanded profile URLs for contacts. Company websites stay empty when only the fund's website is available. Two investments from one fund produce two leads; repeat imports preserve one lead per source or company. Normal CLI checks cover fresh collection and review of an old draft. The full suite contains 502 passing tests; the build and workflow validation pass. ESLint reports 7 existing warnings.
 
 | Task | Change | Acceptance criteria |
 |---|---|---|
@@ -92,3 +92,11 @@ Use the verified ChatGPT / Codex integration from stage 2 as the reference. Conn
 2. Run `npm run scout:full` against a new SQLite database with test sources. Open `npm run review`, edit the draft, and approve it using the existing `MockMailSender`. On a copy of an older database, verify migration, review, and export.
 3. Use the existing ChatGPT / Codex subscription for the first live trial on one test lead. Check the provider and billing source in the run log. Verify additional providers individually when their accounts are available and record each supported mode.
 4. Enable verified integrations one at a time. If a stage fails, pause it and preserve the queue and checkpoints. To switch back to the previous provider, explicitly configure it with the intended billing mode.
+
+## Pre-merge verification for PR #3
+
+Final review identified and fixed two retry and identity regressions. A founder's bio mentioning a trusted investor no longer makes a first-party funding announcement look like an investor post. If Codex founder extraction reaches its quota after a successful crawl, the fetched pages and extracted product signals are saved before the command fails. A retry reuses that evidence. Both cases have CLI regression coverage.
+
+The normal `npm run scout:full` command completed on a new queue using synthetic DeFiLlama, X, and Firecrawl responses with live Codex founder extraction and draft generation through ChatGPT sign-in. The interactive `npm run review` path opened the generated draft, saved an edit through the editor integration, and approved it using `MockMailSender`. The final queue status was `sent`. The draft scored 1.0 before and after the edit. The full command also produced the master and delta Excel exports. An older live-trial database copy opened in draft review and exported successfully after schema initialization.
+
+Local validation passed 502 tests, the TypeScript build, and lint with 7 existing warnings. Native Codex coding tools remain blocked in this Cloud runtime. Even the model-free `codex sandbox linux --help` command fails with `app-server socket directory must be a user-owned directory with mode 0700`. The decision whether to defer Codex patch generation or retain the draft PR until a working runtime is available is pending owner input.

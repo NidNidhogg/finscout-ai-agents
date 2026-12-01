@@ -95,3 +95,40 @@ test('a quota error makes the CLI fail and preserves reviewed work for retry', (
   expect(result.status).toBe(1);
   expect(db.prepare('SELECT status FROM queue_items').pluck().get()).toBe('reviewed');
 }, 30_000);
+
+test('a founder quota failure retains fresh crawl evidence and retry reuses it', () => {
+  const profile = JSON.parse(db.prepare('SELECT profile_json FROM queue_items').pluck().get() as string);
+  profile.sources = {};
+  profile.rawContent.websiteMarkdown = {};
+  db.prepare('UPDATE queue_items SET profile_json = ?').run(JSON.stringify(profile));
+  const shim = path.join(directory, 'crawl-fixture.cjs');
+  writeFileSync(shim, [
+    'global.fetch = async (url) => {',
+    ' if (process.env.NO_CRAWL_EXPECTED) throw new Error("Unexpected repeated crawl");',
+    ' if (!String(url).startsWith("https://api.firecrawl.dev/")) throw new Error("Unexpected request");',
+    ' const markdown = "Alice Example is the co-founder and CTO. We use Solidity for cross-chain settlement.";',
+    ' const page = {markdown, metadata:{sourceURL:"https://fixture.example",statusCode:200}};',
+    ' const body = String(url).endsWith("/v1/crawl") ? {id:"fixture-crawl"}',
+    '   : String(url).includes("/v1/crawl/") ? {status:"completed",data:[page]}',
+    '   : {success:true,data:page};',
+    ' return new Response(JSON.stringify(body),{status:200});',
+    '};',
+  ].join('\n'));
+  environment.NODE_OPTIONS = '--require=' + shim;
+  environment.FIRECRAWL_API_KEY = 'fixture-key';
+  environment.FAKE_CODEX_QUOTA = '1';
+  const failed = runCLI('enrich-pending');
+  expect(failed.status).toBe(1);
+  const row = db.prepare('SELECT status, profile_json FROM queue_items').get() as {
+    status: string; profile_json: string;
+  };
+  expect(row.status).toBe('pending');
+  expect(JSON.parse(row.profile_json).sources.websiteCrawl.lastFetched).toBeTruthy();
+  expect(Object.values(JSON.parse(row.profile_json).rawContent.websiteMarkdown).join(' '))
+    .toContain('Alice Example');
+  delete environment.FAKE_CODEX_QUOTA;
+  environment.NO_CRAWL_EXPECTED = '1';
+  const retry = runCLI('enrich-pending');
+  expect({ status: retry.status, stderr: retry.stderr }).toEqual({ status: 0, stderr: '' });
+  expect(db.prepare('SELECT status FROM queue_items').pluck().get()).toBe('reviewed');
+}, 30_000);
