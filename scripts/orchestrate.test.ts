@@ -22,6 +22,29 @@ function writeExecutable(name: string, body: string): void {
   });
 }
 
+function writeCodexExecutable(): void {
+  const patch = [
+    'diff --git a/source.txt b/source.txt',
+    '--- a/source.txt', '+++ b/source.txt', '@@ -1 +1 @@', '-broken', '+fixed',
+    'diff --git a/added.txt b/added.txt', 'new file mode 100644',
+    '--- /dev/null', '+++ b/added.txt', '@@ -0,0 +1 @@', '+new file',
+    'diff --git a/obsolete.txt b/obsolete.txt', 'deleted file mode 100644',
+    '--- a/obsolete.txt', '+++ /dev/null', '@@ -1 +0,0 @@', '-obsolete', '',
+  ].join('\n');
+  fs.writeFileSync(path.join(bin, 'codex'), [
+    '#!/usr/bin/env node',
+    'const fs = require("node:fs");',
+    'const args = process.argv.slice(2);',
+    'if (args[0] === "login") { console.log("Logged in using ChatGPT"); process.exit(0); }',
+    'const input = fs.readFileSync(0,"utf8");',
+    'fs.appendFileSync(process.env.CALLS_FILE,"called\\n");',
+    'fs.writeFileSync(process.env.CALLS_FILE+".codex",JSON.stringify({args,input}));',
+    'const output = args[args.indexOf("--output-last-message")+1];',
+    'fs.writeFileSync(output,JSON.stringify({patch:' + JSON.stringify(patch) + '}));',
+    'console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:100,output_tokens:20}}));',
+  ].join('\n'), { mode: 0o755 });
+}
+
 function runOrchestrator(options: string[] = [], agent = 'claude'): SpawnSyncReturns<string> {
   return spawnSync(
     'bash',
@@ -34,6 +57,7 @@ function runOrchestrator(options: string[] = [], agent = 'claude'): SpawnSyncRet
         ...process.env,
         PATH: bin + path.delimiter + process.env.PATH,
         AGENT_CLI: agent,
+        CODEX_BIN: path.join(bin, 'codex'),
         CALLS_FILE: callsFile,
         ANTHROPIC_API_KEY: '',
       },
@@ -83,9 +107,10 @@ test('a successful command needs no agent or API key', () => {
   expect(suggestions()).toEqual([]);
 });
 
-test('a validated suggestion keeps the original exit code and creates an applicable patch', () => {
+test.each(['claude', 'codex'])('a validated %s suggestion keeps the original exit code and creates an applicable patch', (agent) => {
   const originalCommit = git('rev-parse', 'HEAD');
-  writeExecutable('claude', [
+  if (agent === 'codex') writeCodexExecutable();
+  else writeExecutable(agent, [
     'printf "called\\n" >> "$CALLS_FILE"',
     'printf "fixed\\n" > source.txt',
     'printf "new file\\n" > added.txt',
@@ -94,12 +119,19 @@ test('a validated suggestion keeps the original exit code and creates an applica
     '',
   ].join('\n'));
 
-  const result = runOrchestrator(['--suggest-only']);
+  const result = runOrchestrator(['--suggest-only'], agent);
 
   expect(result.error).toBeUndefined();
   expect(result.status).toBe(7);
   expect(git('rev-parse', 'HEAD')).toBe(originalCommit);
-  expect(git('diff', '--cached', '--name-only')).toBe('source.txt');
+  expect(git('diff', '--cached', '--name-only')).toBe(agent === 'claude' ? 'source.txt' : '');
+  if (agent === 'codex') {
+    const request = JSON.parse(fs.readFileSync(callsFile + '.codex', 'utf8'));
+    expect(request.args).toEqual(expect.arrayContaining([
+      'forced_login_method="chatgpt"', 'features.shell_tool=false',
+    ]));
+    expect(request.input).toContain('broken');
+  }
   const patchName = suggestions().find((name) => name.endsWith('.patch'))!;
   const patch = fs.readFileSync(path.join(repository, '.claude/heal-failures', patchName), 'utf8');
   expect(patch).toContain('diff --git a/added.txt b/added.txt');

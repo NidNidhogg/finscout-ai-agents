@@ -19,6 +19,7 @@ HEAL_DIR=".claude/heal-failures"
 HEAL_LOG_DIR=".claude/heal-logs"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 TMPDIR_HEAL=$(mktemp -d)
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Colors ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'
@@ -57,11 +58,12 @@ Options:
   --max-retries N     Maximum healing attempts (default: 3)
   --spec-ref PATH     Path to relevant spec.md for context injection
   --timeout SECS      Per-attempt timeout for healing agent (default: 60)
-  --scope-lock PATHS  Comma-separated dirs the healer may modify
+  --scope-lock PATHS  Comma-separated files or dirs the healer may modify
   --suggest-only      Save a patch and return the original command's exit code
 
 Environment:
-  AGENT_CLI           Active executor: "claude" (default) or "gemini"
+  AGENT_CLI           Active executor: "claude" (default), "codex", or "gemini"
+  FINSCOUT_CODEX_HOME Optional Codex state directory containing a ChatGPT login
 
 Exit Codes:
   0 — Command succeeded (possibly after healing in local mode)
@@ -94,8 +96,16 @@ done
 
 # ── Dependency Check ─────────────────────────────────────────────────────────
 check_dependencies() {
-    if ! command -v "$ACTIVE_AGENT" &>/dev/null; then
-        echo -e "${RED}[orchestrator] ERROR: '$ACTIVE_AGENT' CLI not found in PATH.${NC}"
+    local agent_command="$ACTIVE_AGENT"
+    if [[ "$ACTIVE_AGENT" == "codex" ]]; then
+        agent_command="${CODEX_BIN:-codex}"
+        if ! command -v node &>/dev/null || [[ ! -f "$SCRIPT_DIR/../node_modules/ts-node/dist/bin.js" ]]; then
+            echo -e "${RED}[orchestrator] ERROR: Codex patch generation requires Node.js and npm ci.${NC}"
+            exit 2
+        fi
+    fi
+    if ! command -v "$agent_command" &>/dev/null; then
+        echo -e "${RED}[orchestrator] ERROR: '$agent_command' CLI not found in PATH.${NC}"
         echo -e "${YELLOW}[orchestrator] Install it or set AGENT_CLI to an available agent.${NC}"
         exit 2
     fi
@@ -170,7 +180,7 @@ PROMPT
     # Inject scope lock
     if [[ -n "$SCOPE_LOCK" ]]; then
         cat >> "$prompt_file" <<PROMPT
-SCOPE-LOCKED FILES (you may ONLY modify files in these directories):
+SCOPE-LOCKED PATHS (you may ONLY modify these files or directories):
 $SCOPE_LOCK
 
 PROMPT
@@ -266,6 +276,11 @@ heal_attempt() {
     if [[ "$ACTIVE_AGENT" == "claude" ]]; then
         timeout "${TIMEOUT}s" "$ACTIVE_AGENT" -p "$(cat "$prompt_file")" \
             --allowedTools Bash,Edit,Read,Write \
+            > "$HEAL_LOG_DIR/response_${TIMESTAMP}_attempt${attempt}.txt" 2>&1 || agent_exit=$?
+    elif [[ "$ACTIVE_AGENT" == "codex" ]]; then
+        timeout "${TIMEOUT}s" node "$SCRIPT_DIR/../node_modules/ts-node/dist/bin.js" \
+            --project "$SCRIPT_DIR/../tsconfig.json" --transpile-only \
+            "$SCRIPT_DIR/../src/cli/codex-patch.ts" "$prompt_file" "$SCOPE_LOCK" \
             > "$HEAL_LOG_DIR/response_${TIMESTAMP}_attempt${attempt}.txt" 2>&1 || agent_exit=$?
     elif [[ "$ACTIVE_AGENT" == "gemini" ]]; then
         # Gemini CLI prompt mode (adjust flags as Gemini CLI evolves)
