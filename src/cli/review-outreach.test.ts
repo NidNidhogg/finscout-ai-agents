@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawnSync } from 'child_process';
 import type Database from 'better-sqlite3';
 import { prompt } from 'enquirer';
@@ -14,6 +16,7 @@ jest.mock('child_process', () => ({ spawnSync: jest.fn() }));
 const promptMock = jest.mocked(prompt);
 const editorMock = jest.mocked(spawnSync);
 let db: Database.Database;
+let directory: string;
 let id: string;
 let sender: IMailSender & { send: jest.Mock };
 
@@ -22,7 +25,8 @@ beforeEach(() => {
   editorMock.mockReset();
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   jest.spyOn(console, 'clear').mockImplementation(() => undefined);
-  db = openReviewDatabase(':memory:');
+  directory = mkdtempSync(path.join(os.tmpdir(), 'finscout-draft-review-test-'));
+  db = openReviewDatabase(path.join(directory, 'queue.db'));
   const profile = makeProfile();
   id = profile.id;
   db.prepare(`
@@ -34,12 +38,13 @@ beforeEach(() => {
 
 afterEach(() => {
   db.close();
+  rmSync(directory, { recursive: true, force: true });
   jest.restoreAllMocks();
 });
 
-function addRun(subject: string | null, body: string | null): string {
+function addRun(subject: string | null, body: string | null, database = db): string {
   const runId = randomUUID();
-  db.prepare(`
+  database.prepare(`
     INSERT INTO agent_runs
       (id, queue_item_id, status, model, started_at, completed_at, draft_subject, draft_body)
     VALUES (?, ?, 'completed', 'fixture', ?, ?, ?, ?)
@@ -200,4 +205,98 @@ test('interrupting review leaves an incomplete draft available', async () => {
   await reviewOutreach(db, sender);
   expect(queueStatus()).toBe('drafted');
   expect(sender.send).not.toHaveBeenCalled();
+});
+
+describe('regeneration from a stale review session', () => {
+  let peer: Database.Database;
+
+  beforeEach(() => {
+    peer = openReviewDatabase(db.name);
+  });
+
+  afterEach(() => {
+    peer.close();
+  });
+
+  test.each(['missing run', 'incomplete run'])(
+    'preserves a replacement draft when the old view showed %s', async (original) => {
+      if (original === 'incomplete run') addRun(null, null);
+      let replacementQueue: unknown;
+      let replacementRuns: unknown;
+      promptMock.mockImplementationOnce(async () => {
+        peer.prepare("UPDATE queue_items SET status = 'reviewed' WHERE id = ?").run(id);
+        const replacementId = addRun('replacement subject', 'Replacement body.', peer);
+        peer.prepare('UPDATE agent_runs SET input_tokens = 123 WHERE id = ?').run(replacementId);
+        peer.prepare(`
+          UPDATE queue_items SET status = 'drafted', agent_run_id = ?,
+            draft_score = 1, draft_violations_json = '[]' WHERE id = ?
+        `).run(replacementId, id);
+        replacementQueue = peer.prepare('SELECT * FROM queue_items WHERE id = ?').get(id);
+        replacementRuns = peer.prepare('SELECT * FROM agent_runs ORDER BY rowid').all();
+        return { action: 'regenerate' };
+      });
+
+      await reviewOutreach(db, sender);
+
+      expect(queueStatus()).toBe('drafted');
+      expect(db.prepare('SELECT * FROM queue_items WHERE id = ?').get(id)).toEqual(replacementQueue);
+      expect(db.prepare('SELECT * FROM agent_runs ORDER BY rowid').all()).toEqual(replacementRuns);
+      expect(sender.send).not.toHaveBeenCalled();
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Regeneration skipped.'));
+    },
+  );
+
+  test.each([
+    ['completed text', 'new subject', 'New body.'],
+    ['subject only', 'new subject', null],
+    ['body only', null, 'New body.'],
+  ] as const)('preserves %s edited in the same run by another session', async (_label, subject, body) => {
+    const runId = addRun(null, null);
+    let updatedQueue: unknown;
+    let updatedRun: unknown;
+    promptMock.mockImplementationOnce(async () => {
+      peer.prepare('UPDATE agent_runs SET draft_subject = ?, draft_body = ? WHERE id = ?')
+        .run(subject, body, runId);
+      peer.prepare('UPDATE queue_items SET draft_score = 0.9 WHERE id = ?').run(id);
+      updatedQueue = peer.prepare('SELECT * FROM queue_items WHERE id = ?').get(id);
+      updatedRun = peer.prepare('SELECT * FROM agent_runs WHERE id = ?').get(runId);
+      return { action: 'regenerate' };
+    });
+
+    await reviewOutreach(db, sender);
+
+    expect(db.prepare('SELECT * FROM queue_items WHERE id = ?').get(id)).toEqual(updatedQueue);
+    expect(db.prepare('SELECT * FROM agent_runs WHERE id = ?').get(runId)).toEqual(updatedRun);
+    expect(sender.send).not.toHaveBeenCalled();
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Regeneration skipped.'));
+  });
+
+  test.each(['reviewed', 'agent-running', 'sent', 'discarded'])(
+    'preserves a queue item that has moved to %s', async (status) => {
+      addRun(null, null);
+      let updated: unknown;
+      promptMock.mockImplementationOnce(async () => {
+        peer.prepare('UPDATE queue_items SET status = ?, draft_score = 0.5 WHERE id = ?').run(status, id);
+        updated = peer.prepare('SELECT * FROM queue_items WHERE id = ?').get(id);
+        return { action: 'regenerate' };
+      });
+
+      await reviewOutreach(db, sender);
+
+      expect(db.prepare('SELECT * FROM queue_items WHERE id = ?').get(id)).toEqual(updated);
+      expect(sender.send).not.toHaveBeenCalled();
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Regeneration skipped.'));
+    },
+  );
+
+  test('a complete draft cannot be requeued by returning an unavailable regeneration action', async () => {
+    addRun('complete subject', 'Complete body.');
+    promptMock.mockResolvedValueOnce({ action: 'regenerate' });
+
+    await reviewOutreach(db, sender);
+
+    expect(queueStatus()).toBe('drafted');
+    expect(sender.send).not.toHaveBeenCalled();
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Regeneration skipped.'));
+  });
 });

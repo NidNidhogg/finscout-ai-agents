@@ -65,6 +65,10 @@ interface DraftedRow {
   draft_violations_json: string | null;
 }
 
+type CurrentDraftRow = Pick<DraftedRow, 'draft_run_id' | 'draft_subject' | 'draft_body'> & {
+  status: string;
+};
+
 interface DraftedItem {
   id:           string;
   draftRunId:   string | null;
@@ -81,6 +85,8 @@ interface DraftedItem {
 
 const RULE  = '═'.repeat(66);
 const HRULE = '─'.repeat(66);
+const LEGACY_SUBJECT_HINT = '(no draft — re-run generate-outreach)';
+const LEGACY_BODY_HINT = '(no draft body — re-run generate-outreach to produce outreach copy for this lead)';
 
 function approvalBlockReason(item: DraftedItem): string | undefined {
   if (!item.draftRunId) return 'No saved draft. Request regeneration first.';
@@ -92,6 +98,32 @@ function approvalBlockReason(item: DraftedItem): string | undefined {
 
 function draftText(value: string | null, legacyHint: string): string {
   return value?.trim() === legacyHint ? '' : value ?? '';
+}
+
+function requestRegenerationIfUnchanged(db: Database.Database, item: DraftedItem): boolean {
+  if (!approvalBlockReason(item)) return false;
+  // Hold the write reservation while checking the displayed version and changing state.
+  return db.transaction(() => {
+    const current = db.prepare<[string], CurrentDraftRow>(`
+      SELECT qi.status, ar.id AS draft_run_id, ar.draft_subject, ar.draft_body
+        FROM queue_items qi
+        LEFT JOIN agent_runs ar ON ar.id = (
+          SELECT id FROM agent_runs WHERE queue_item_id = qi.id
+           ORDER BY started_at DESC, rowid DESC LIMIT 1
+        )
+       WHERE qi.id = ?
+    `).get(item.id);
+    if (!current || current.status !== 'drafted' || current.draft_run_id !== item.draftRunId ||
+        draftText(current.draft_subject, LEGACY_SUBJECT_HINT) !== item.draftSubject ||
+        draftText(current.draft_body, LEGACY_BODY_HINT) !== item.draftBody) {
+      return false;
+    }
+    return db.prepare(`
+      UPDATE queue_items
+         SET status = 'reviewed', draft_score = NULL, draft_violations_json = NULL
+       WHERE id = ? AND status = 'drafted'
+    `).run(item.id).changes === 1;
+  }).immediate();
 }
 
 function displayItem(item: DraftedItem, index: number, total: number): void {
@@ -267,8 +299,8 @@ export async function reviewOutreach(
         profile,
         tier,
         tierReason,
-        draftSubject: draftText(row.draft_subject, '(no draft — re-run generate-outreach)'),
-        draftBody:    draftText(row.draft_body, '(no draft body — re-run generate-outreach to produce outreach copy for this lead)'),
+        draftSubject: draftText(row.draft_subject, LEGACY_SUBJECT_HINT),
+        draftBody:    draftText(row.draft_body, LEGACY_BODY_HINT),
         lintScore:    row.draft_score,
         lintViolations: row.draft_violations_json
           ? (JSON.parse(row.draft_violations_json) as { rule: string; severity: string; detail: string }[])
@@ -373,14 +405,12 @@ export async function reviewOutreach(
       }
 
       if (action === 'regenerate') {
-        const updated = db.prepare(`
-          UPDATE queue_items
-             SET status = 'reviewed', draft_score = NULL, draft_violations_json = NULL
-           WHERE id = ? AND status = 'drafted'
-        `).run(item.id);
-        if (updated.changes === 1) {
+        if (requestRegenerationIfUnchanged(db, item)) {
           regenerated++;
           console.log('[review-outreach] Queued for regeneration. Run generate-outreach.ts to create a new draft.');
+        } else {
+          skipped++;
+          console.log('[review-outreach] Regeneration skipped. Reopen review to see the current draft.');
         }
         break;
       }

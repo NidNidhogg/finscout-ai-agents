@@ -306,6 +306,8 @@ Presents every `drafted` item sorted Tier A → B → C, then by `enqueued_at` D
 
 Missing text is shown as a display hint and never inserted into the email. Approval stays disabled until both fields contain text. Editing can repair a legacy draft with missing fields. If no draft record exists, request regeneration and run `npx ts-node src/cli/generate-outreach.ts`; existing run history, annotations, and usage records are retained.
 
+If another session changes the draft while its review menu is open, regeneration is skipped. Reopen review to see the current version.
+
 Ctrl+C exits gracefully with a sent/discarded/skipped/regeneration summary.
 
 ```bash
