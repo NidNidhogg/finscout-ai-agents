@@ -61,7 +61,7 @@ async function performPulseCheck() {
     } else {
       console.error('⚠️ PULSE CHECK WARNING: Ecosystem portal reports non-secure status.');
     }
-  } catch (error) {
+  } catch {
     console.error('❌ PULSE CHECK FAILED: Cannot reach the Portal API. Service will start but ecosystem connectivity is broken.');
   }
 }

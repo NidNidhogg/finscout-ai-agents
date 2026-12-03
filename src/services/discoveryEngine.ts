@@ -1,5 +1,20 @@
 import { Lead, LeadsResponseSchema } from '../schema/lead.schema';
 
+/** Company data consumed by the discovery qualification and scoring rules. */
+export interface DiscoveryCompany {
+  name?: string;
+  company_name?: string;
+  sector: string;
+  description?: string;
+  funding_stage: string;
+  months_since_funding: number;
+  headcount?: number;
+  hiring_senior_tech?: boolean;
+  security_signaling?: boolean;
+  identified_lprs?: string[];
+  cheap_outstaffing?: boolean;
+}
+
 /**
  * Discovery Engine Service
  * 
@@ -11,14 +26,14 @@ export class DiscoveryEngine {
   /**
    * Evaluate a batch of raw company data and return a JSON array of qualified leads.
    */
-  public async evaluateLeads(companies: any[]): Promise<Lead[]> {
+  public async evaluateLeads(companies: DiscoveryCompany[]): Promise<Lead[]> {
     console.log(`[Discovery] Evaluating ${companies.length} potential leads...`);
 
     // NOTE: In a production environment, this would call Google Gemini 2.0 Flash 
     // for deep reasoning. Here we implement the Lead Architect's logic as a 
     // robust rule engine for verification purposes.
     
-    const results: Lead[] = [];
+    const results = [];
 
     for (const raw of companies) {
       // ── HARD GATES: Qualification ───────────────────────────────
