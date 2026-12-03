@@ -119,7 +119,7 @@ test('resuming rotates ownership even when it uses the same agent-run ID', async
   const previous = db.prepare('SELECT agent_run_id, agent_run_token FROM queue_items').get() as {
     agent_run_id: string; agent_run_token: string;
   };
-  db.prepare('UPDATE agent_runs SET input_tokens = 250, output_tokens = 50').run();
+  db.prepare('UPDATE agent_runs SET input_tokens = 250, output_tokens = 50, usage_json = NULL').run();
   expire();
   const next = harness(second);
   const resumed = next.resumeIfIncomplete(id);

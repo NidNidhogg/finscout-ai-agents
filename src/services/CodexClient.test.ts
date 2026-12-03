@@ -70,6 +70,12 @@ test('accepts a completed response after a CLI diagnostic item', async () => {
     .resolves.toMatchObject({ value: { reply: 'ok' } });
 });
 
+test.each(['invalid', 'tool'])('retains completed usage when %s output is rejected', async (mode) => {
+  process.env.CODEX_TEST_MODE = mode;
+  await expect(new CodexClient({ command }).generate('prompt', {})).rejects
+    .toMatchObject({ usage: { inputTokens: 10, outputTokens: 5 } });
+});
+
 test.each([
   ['quota', 'usage limit reached'],
   ['invalid', 'invalid structured response'],

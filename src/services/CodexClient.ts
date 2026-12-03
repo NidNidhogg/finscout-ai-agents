@@ -5,7 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 
 export class CodexError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly usage?: { inputTokens: number; outputTokens: number }) {
     super(message);
     this.name = 'CodexError';
   }
@@ -98,6 +98,7 @@ export class CodexClient {
   async generate(prompt: string, schema: Record<string, unknown>): Promise<CodexResult> {
     await this.checkReady();
     const directory = await mkdtemp(path.join(os.tmpdir(), 'finscout-codex-'));
+    let observedUsage: { inputTokens: number; outputTokens: number } | undefined;
     try {
       const schemaPath = path.join(directory, 'schema.json');
       const replyPath = path.join(directory, 'reply.json');
@@ -120,14 +121,17 @@ export class CodexClient {
       let completed = false;
       let inputTokens = 0;
       let outputTokens = 0;
-      for (const line of response.stdout.split('\n').filter(Boolean)) {
-        const event = EventSchema.parse(JSON.parse(line));
+      const events = response.stdout.split('\n').filter(Boolean).map(line => EventSchema.parse(JSON.parse(line)));
+      for (const event of events) {
         if (event.type === 'turn.completed') {
           const usage = UsageSchema.parse(event.usage);
           completed = true;
           inputTokens += usage.input_tokens;
           outputTokens += usage.output_tokens;
+          observedUsage = { inputTokens, outputTokens };
         }
+      }
+      for (const event of events) {
         if (event.type === 'item.completed') {
           const item = ItemSchema.parse(event.item);
           // Diagnostic items can precede a successfully completed, validated turn.
@@ -144,8 +148,8 @@ export class CodexClient {
         outputTokens,
       };
     } catch (error) {
-      if (error instanceof CodexError) throw error;
-      throw new CodexError('Codex returned an invalid structured response.');
+      if (error instanceof CodexError) throw new CodexError(error.message, error.usage ?? observedUsage);
+      throw new CodexError('Codex returned an invalid structured response.', observedUsage);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

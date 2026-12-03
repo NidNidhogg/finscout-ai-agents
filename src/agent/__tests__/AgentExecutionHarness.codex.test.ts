@@ -76,3 +76,19 @@ test('retains the no-signals outcome', async () => {
   await harness.run(id, context);
   expect(db.prepare('SELECT status FROM queue_items').pluck().get()).toBe('discarded');
 });
+
+test('records available usage even when the outreach structure is invalid', async () => {
+  generate.mockResolvedValue({ value: { malformed: true }, inputTokens: 17, outputTokens: 3 });
+  await expect(new AgentExecutionHarness({ db, provider: 'codex' }).run(id, context))
+    .rejects.toThrow('invalid outreach response');
+  expect(db.prepare('SELECT input_tokens,output_tokens,cost_usd_known FROM agent_runs').get())
+    .toEqual({ input_tokens: 17, output_tokens: 3, cost_usd_known: 0 });
+});
+
+test('records completed usage carried by an adapter validation error', async () => {
+  generate.mockRejectedValue(new CodexError('invalid structured response', { inputTokens: 17, outputTokens: 3 }));
+  await expect(new AgentExecutionHarness({ db, provider: 'codex' }).run(id, context))
+    .rejects.toThrow('invalid structured response');
+  expect(db.prepare('SELECT input_tokens,output_tokens,cost_usd_known FROM agent_runs').get())
+    .toEqual({ input_tokens: 17, output_tokens: 3, cost_usd_known: 0 });
+});
