@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 export function initializeReviewDatabase(db: Database.Database): void {
   if (db.readonly) return;
@@ -63,6 +63,7 @@ export function initializeReviewDatabase(db: Database.Database): void {
       provider: "ALTER TABLE agent_runs ADD COLUMN provider TEXT NOT NULL DEFAULT 'gemini'",
       billing_source: "ALTER TABLE agent_runs ADD COLUMN billing_source TEXT NOT NULL DEFAULT 'api'",
       cost_usd_known: 'ALTER TABLE agent_runs ADD COLUMN cost_usd_known INTEGER NOT NULL DEFAULT 1',
+      usage_json: 'ALTER TABLE agent_runs ADD COLUMN usage_json TEXT',
     };
     for (const [col, ddl] of Object.entries(colMigrations)) {
       if (!cols.includes(col)) db.exec(ddl);

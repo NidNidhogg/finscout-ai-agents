@@ -20,8 +20,10 @@ import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enrichedProfile';
 import {
   AgentExecutionHarness, NO_SIGNALS_SENTINEL, QueueItemUnavailableError, RunOwnershipLostError,
+  ProviderRequestError,
 } from '../agent/AgentExecutionHarness';
 import type { RunContext } from '../agent/AgentExecutionHarness';
+import { formatUsageReport } from '../agent/usage';
 import { lintDraft } from '../services/draft-linter';
 import { getAIModel, getAIProvider } from '../config/ai-provider';
 import { CodexClient, CodexError } from '../services/CodexClient';
@@ -221,7 +223,9 @@ async function main(): Promise<void> {
 
   if (rows.length === 0) {
     console.log('[generate-outreach] No reviewed profiles found. Nothing to draft.');
-    process.exit(0);
+    console.log(formatUsageReport(db));
+    db.close();
+    return;
   }
 
   console.log(`[generate-outreach] Found ${rows.length} reviewed profile(s). Running agent loop…\n`);
@@ -230,9 +234,6 @@ async function main(): Promise<void> {
   let discarded = 0;
   let failed = 0;
   let skipped = 0;
-  let totalCostUsd = 0;
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
 
   for (const row of rows) {
     const profile = EnrichedProfileSchema.parse(JSON.parse(row.profile_json));
@@ -266,10 +267,11 @@ async function main(): Promise<void> {
     process.stdout.write(`  → ${companyLabel}${contactNote} [${source}]… `);
 
     try {
-      const record = await harness.run(row.id, context);
-      totalCostUsd += record.costUsd ?? 0;
-      totalInputTokens += record.inputTokens;
-      totalOutputTokens += record.outputTokens;
+      const record = await harness.resumeIfIncomplete(row.id) ?? await harness.run(row.id, context);
+      if (!record.completedAt) throw new QueueItemUnavailableError(row.id);
+      if (record.status === 'failed') {
+        throw new Error(record.errorMessage ?? 'Generation failed during resume.');
+      }
 
       const isNoSignals =
         record.draftBody === NO_SIGNALS_SENTINEL ||
@@ -306,11 +308,11 @@ async function main(): Promise<void> {
         const budgetNote =
           record.status === 'budget_exhausted' ? ` [budget_exhausted @ iter ${record.iterationCount}]` : '';
         const billingNote = record.costUsd === null
-          ? 'ChatGPT subscription'
+          ? (record.billingSource === 'chatgpt_subscription' ? 'ChatGPT subscription' : 'cost unavailable')
           : 'cost $' + record.costUsd.toFixed(4);
         console.log(
           `done (${record.iterationCount} iteration(s)${budgetNote}` +
-          ` · ${billingNote} · ${record.inputTokens}+${record.outputTokens} tok)`,
+          ` · ${billingNote} · ${record.usage.inputTokens ?? 'unknown'}+${record.usage.outputTokens ?? 'unknown'} measured tok)`,
         );
         if (lint.violations.length > 0) {
           console.log(
@@ -326,7 +328,7 @@ async function main(): Promise<void> {
       }
       console.log(`FAILED: ${err instanceof Error ? err.message : String(err)}`);
       failed++;
-      if (err instanceof CodexError) break;
+      if (err instanceof ProviderRequestError || (err instanceof CodexError && err.kind === 'provider')) break;
     }
   }
 
@@ -337,23 +339,13 @@ async function main(): Promise<void> {
   fs.writeFileSync(outPath, renderMarkdown(drafts, ts), { encoding: 'utf-8', flag: 'wx' });
 
   console.log(`\n[generate-outreach] ${drafts.length} draft(s) written → ${outPath}`);
-  if (totalCostUsd > 0) {
-    const perLead = drafts.length > 0 ? totalCostUsd / drafts.length : 0;
-    console.log(
-      `[generate-outreach] LLM cost: $${totalCostUsd.toFixed(4)} total` +
-      ` ($${perLead.toFixed(4)}/draft · ${totalInputTokens}+${totalOutputTokens} tok)`,
-    );
-  }
+  console.log(formatUsageReport(db));
   if (discarded > 0)
     console.log(`[generate-outreach] ${discarded} discarded (agent found no technical signals).`);
   if (failed > 0)
     console.log(`[generate-outreach] ${failed} failed (agent error — status rolled back to reviewed).`);
   if (skipped > 0)
     console.log(`[generate-outreach] ${skipped} skipped (claimed elsewhere or superseded).`);
-  if (PROVIDER === 'codex') {
-    console.log('[generate-outreach] ChatGPT subscription · ' +
-      totalInputTokens + '+' + totalOutputTokens + ' tokens · monetary cost unavailable');
-  }
   if (failed > 0) process.exitCode = 1;
 }
 

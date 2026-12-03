@@ -1,6 +1,7 @@
 import { openReviewDatabase } from '../review-queue/database';
 import { createReviewQueue } from '../review-queue/ReviewQueue';
 import type { ReviewQueueStats } from '../review-queue/types';
+import { formatUsageReport } from '../agent/usage';
 
 function formatPct(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
@@ -50,6 +51,8 @@ async function main(): Promise<void> {
   const queue = createReviewQueue({ db });
   const stats = await queue.getStats();
   console.log(formatStats(stats));
+  console.log(formatUsageReport(db));
+  db.close();
 }
 
 if (require.main === module) {

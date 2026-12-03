@@ -8,9 +8,10 @@ import { FirecrawlFetcher } from '../enrichment/website/FirecrawlFetcher';
 import { ConcreteXApiClient } from '../enrichment/x-signal/ConcreteXApiClient';
 import { EnrichedProfileSchema } from '../schema/enrichedProfile';
 import type { EnrichedProfile } from '../schema/enrichedProfile';
-import { estimateCostUsd } from '../config/model-pricing';
+import { addResponseUsage, emptyUsage, restoreUsage } from './usage';
+import type { UsageCheckpoint } from './usage';
 import type { AIProvider } from '../config/ai-provider';
-import { CodexClient } from '../services/CodexClient';
+import { CodexClient, CodexError } from '../services/CodexClient';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -34,6 +35,14 @@ export class RunOwnershipLostError extends Error {
   constructor(id: string) {
     super('Generation ownership was revoked for queue item ' + id + '.');
     this.name = 'RunOwnershipLostError';
+  }
+}
+
+/** A request cannot proceed with the current provider or configuration. */
+export class ProviderRequestError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ProviderRequestError';
   }
 }
 
@@ -178,9 +187,10 @@ export interface AgentRunRecord {
   draftSubject: string | null;
   draftBody: string | null;
   errorMessage: string | null;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
   costUsd: number | null;
+  usage: UsageCheckpoint;
 }
 
 export interface RunContext {
@@ -236,11 +246,7 @@ interface AgentRunRow {
   provider: AIProvider;
   billing_source: 'api' | 'chatgpt_subscription';
   cost_usd_known: number;
-}
-
-interface UsageTotals {
-  inputTokens: number;
-  outputTokens: number;
+  usage_json: string | null;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -409,11 +415,11 @@ export class AgentExecutionHarness {
       if (updated.changes === 0) throw new QueueItemUnavailableError(queueItemId);
       this.db.prepare(`
         INSERT INTO agent_runs
-          (id, queue_item_id, status, model, started_at, history_json, provider, billing_source, cost_usd_known)
-        VALUES (?, ?, 'running', ?, ?, '[]', ?, ?, ?)
+          (id, queue_item_id, status, model, started_at, history_json, provider, billing_source, cost_usd_known, usage_json)
+        VALUES (?, ?, 'running', ?, ?, '[]', ?, ?, 0, ?)
       `).run(claim.runId, queueItemId, this.model, now, this.provider,
         this.provider === 'codex' ? 'chatgpt_subscription' : 'api',
-        this.provider === 'codex' ? 0 : 1);
+        JSON.stringify(emptyUsage()));
       this.db.prepare(`
         UPDATE agent_runs SET status = 'failed', completed_at = ?, error_message = 'Superseded by a new generation'
          WHERE queue_item_id = ? AND id != ?
@@ -452,11 +458,22 @@ export class AgentExecutionHarness {
 
   private checkpoint(
     claim: RunClaim, history: Content[], iterationCount?: number, status?: AgentRunStatus,
+    usage?: UsageCheckpoint,
   ): void {
-    this.withClaim(claim, () => this.db.prepare(`
+    this.withClaim(claim, () => {
+      const saved = this.db.prepare(`
       UPDATE agent_runs SET history_json = ?, iteration_count = COALESCE(?, iteration_count),
         status = COALESCE(?, status) WHERE id = ?
-    `).run(JSON.stringify(history), iterationCount ?? null, status ?? null, claim.runId));
+      `).run(JSON.stringify(history), iterationCount ?? null, status ?? null, claim.runId);
+      if (saved.changes !== 1) throw new Error('The run checkpoint could not be saved.');
+      if (usage) {
+        const recorded = this.db.prepare(`UPDATE agent_runs SET usage_json = ?, input_tokens = ?, output_tokens = ?,
+          cost_usd = ?, cost_usd_known = ? WHERE id = ?`)
+          .run(JSON.stringify(usage), usage.inputTokens ?? 0, usage.outputTokens ?? 0,
+            usage.costUsd ?? 0, Number(usage.costUsd !== null && usage.missingCost === 0 && !usage.legacy), claim.runId);
+        if (recorded.changes !== 1) throw new Error('Response usage could not be saved.');
+      }
+    });
   }
 
   async run(queueItemId: string, context: RunContext): Promise<AgentRunRecord> {
@@ -476,9 +493,8 @@ export class AgentExecutionHarness {
             }).slice(0, MARKDOWN_CAP),
         }],
       }];
-      const usage: UsageTotals = { inputTokens: 0, outputTokens: 0 };
+      const usage = emptyUsage();
       const draft = await this.executeLoop(claim, history, usage);
-      this.persistUsage(claim, usage);
       return this.finishRun(claim, draft);
     } catch (error) {
       if (!this.failRun(claim, error)) throw new RunOwnershipLostError(queueItemId);
@@ -494,7 +510,7 @@ export class AgentExecutionHarness {
       if (!queue || !['reviewed', 'agent-running'].includes(queue.status)) return null;
       const run = this.db.prepare<[string, string | null, string | null], AgentRunRow>(`
         SELECT * FROM agent_runs WHERE queue_item_id = ?
-          AND status IN ('running', 'budget_exhausted') AND completed_at IS NULL
+          AND ((status IN ('running', 'budget_exhausted') AND completed_at IS NULL) OR status = 'failed')
           AND (? IS NULL OR id = ?) ORDER BY started_at DESC, rowid DESC LIMIT 1
       `).get(queueItemId, queue.agent_run_id, queue.agent_run_id);
       if (!run) return null;
@@ -504,13 +520,15 @@ export class AgentExecutionHarness {
         return { record: this.loadRecord(run.id) };
       }
       if (run.provider !== this.provider || run.model !== this.model) {
-        throw new Error('Resume the run with its original provider and model.');
+        throw new ProviderRequestError('Resume the run with its original provider and model.');
       }
       const claim: RunClaim = { queueItemId, runId: run.id, token: randomUUID() };
       this.db.prepare(`
         UPDATE queue_items SET status = 'agent-running', agent_run_id = ?,
           agent_run_token = ?, agent_heartbeat_at = ?, draft_score = NULL, draft_violations_json = NULL WHERE id = ?
       `).run(run.id, claim.token, new Date().toISOString(), queueItemId);
+      this.db.prepare("UPDATE agent_runs SET status = ?, completed_at = NULL, error_message = NULL WHERE id = ?")
+        .run(run.status === 'budget_exhausted' ? 'budget_exhausted' : 'running', run.id);
       return { claim, run };
     }).immediate();
     if (!selected) return null;
@@ -522,38 +540,55 @@ export class AgentExecutionHarness {
         this.failRun(claim, new Error('Stale run with empty history — cannot resume'));
         return null;
       }
-      const usage = { inputTokens: run.input_tokens ?? 0, outputTokens: run.output_tokens ?? 0 };
-      const draft = await this.executeLoop(claim, history, usage);
-      this.persistUsage(claim, usage);
+      const usage = restoreUsage(run);
+      const draft = await this.executeLoop(claim, history, usage, run.iteration_count);
       return this.finishRun(claim, draft);
     } catch (error) {
       if (!this.failRun(claim, error)) throw new RunOwnershipLostError(queueItemId);
-      return this.loadRecord(claim.runId);
+      throw error;
     }
   }
 
   private async executeLoop(
     claim: RunClaim,
     history: Content[],
-    usage: UsageTotals,
+    usage: UsageCheckpoint,
+    initialIterationCount = 0,
   ): Promise<ParsedDraft> {
     const argCountMap = new Map<string, number>();
     const nameCountMap = new Map<string, number>();
-    let iterationCount = 0;
+    let iterationCount = initialIterationCount;
+
+    for (const content of history.slice(0, -1)) {
+      const calls = content.role === 'model'
+        ? content.parts?.flatMap(part => part.functionCall ? [part.functionCall] : []) ?? [] : [];
+      this.exceedsRepeatLimits(calls, argCountMap, nameCountMap);
+    }
+
+    // A response checkpoint can precede tool execution or final draft completion.
+    // Restore it without asking the model for, or counting, that response again.
+    const last = history[history.length - 1];
+    if (last?.role === 'model') {
+      const pending = last.parts?.flatMap(part => part.functionCall ? [part.functionCall] : []) ?? [];
+      if (pending.length > 0) {
+        if (this.exceedsRepeatLimits(pending, argCountMap, nameCountMap)) {
+          return this.finalizeBudgetExhausted(claim, history, 'repeat_limit', usage);
+        }
+        await this.completeTools(claim, history, pending);
+      } else {
+        const draft = parseDraft(last.parts?.map(part => part.text ?? '').join('') ?? '');
+        if (draft.body && (draft.body === NO_SIGNALS_SENTINEL || draft.subject)) return draft;
+      }
+    }
 
     while (iterationCount < this.maxIterations) {
       iterationCount++;
 
       this.checkpoint(claim, history, iterationCount);
 
-      const response = await this.generateResponse(history);
-      usage.inputTokens += response.usageMetadata?.promptTokenCount ?? 0;
-      usage.outputTokens += response.usageMetadata?.candidatesTokenCount ?? 0;
-      this.persistUsage(claim, usage);
+      const response = await this.generateResponse(claim, history, usage);
       const candidate = response.candidates?.[0];
       if (!candidate?.content) throw new Error('The selected model returned no candidates');
-
-      history.push(candidate.content);
 
       const functionCalls = response.functionCalls;
 
@@ -570,39 +605,34 @@ export class AgentExecutionHarness {
         return this.finalizeBudgetExhausted(claim, history, 'repeat_limit', usage);
       }
 
-      const toolResults = await Promise.allSettled(
-        functionCalls.map((call) => this.dispatchTool(call)),
-      );
-
-      const functionResponseParts = toolResults.map((settled, i) => ({
-        functionResponse: {
-          name: functionCalls[i]!.name ?? '',
-          response:
-            settled.status === 'fulfilled'
-              ? settled.value
-              : {
-                  error:
-                    settled.reason instanceof Error
-                      ? settled.reason.message
-                      : String(settled.reason),
-                },
-        },
-      }));
-
-      history.push({ role: 'user', parts: functionResponseParts });
-
-      // Persist after tool results — must happen before next generateContent call
-      this.checkpoint(claim, history);
+      await this.completeTools(claim, history, functionCalls);
     }
 
     return this.finalizeBudgetExhausted(claim, history, 'iteration_limit', usage);
+  }
+
+  private async completeTools(claim: RunClaim, history: Content[], calls: FunctionCall[]): Promise<void> {
+    const toolResults = await Promise.allSettled(calls.map(call => this.dispatchTool(call)));
+    const functionResponseParts = toolResults.map((settled, i) => ({
+      functionResponse: {
+        name: calls[i]!.name ?? '',
+        response: settled.status === 'fulfilled'
+          ? settled.value
+          : { error: settled.reason instanceof Error ? settled.reason.message : String(settled.reason) },
+      },
+    }));
+
+    history.push({ role: 'user', parts: functionResponseParts });
+
+    // Persist after tool results — must happen before next generateContent call.
+    this.checkpoint(claim, history);
   }
 
   private async finalizeBudgetExhausted(
     claim: RunClaim,
     history: Content[],
     reason: 'iteration_limit' | 'repeat_limit',
-    usage: UsageTotals,
+    usage: UsageCheckpoint,
   ): Promise<ParsedDraft> {
     const budgetMessage =
       reason === 'repeat_limit'
@@ -613,15 +643,7 @@ export class AgentExecutionHarness {
 
     this.checkpoint(claim, history, undefined, 'budget_exhausted');
 
-    const response = await this.generateResponse(history, true);
-    usage.inputTokens += response.usageMetadata?.promptTokenCount ?? 0;
-    usage.outputTokens += response.usageMetadata?.candidatesTokenCount ?? 0;
-    this.persistUsage(claim, usage);
-    const candidate = response.candidates?.[0];
-    if (candidate?.content) {
-      history.push(candidate.content);
-      this.checkpoint(claim, history);
-    }
+    const response = await this.generateResponse(claim, history, usage, true);
 
     const draft = parseDraft(response.text ?? '');
     if (!draft.body || (draft.body !== NO_SIGNALS_SENTINEL && !draft.subject)) {
@@ -630,13 +652,27 @@ export class AgentExecutionHarness {
     return draft;
   }
 
-  private async generateResponse(history: Content[], finalOnly = false): Promise<GenerateContentResponse> {
+  private recordResponse(claim: RunClaim, history: Content[], usage: UsageCheckpoint, response: GenerateContentResponse): void {
+    Object.assign(usage, addResponseUsage(usage, this.model, this.provider === 'codex',
+      response.usageMetadata?.promptTokenCount, response.usageMetadata?.candidatesTokenCount));
+    const content = response.candidates?.[0]?.content;
+    if (content) history.push(content);
+    this.checkpoint(claim, history, undefined, undefined, usage);
+  }
+
+  private async generateResponse(
+    claim: RunClaim, history: Content[], usage: UsageCheckpoint, finalOnly = false,
+  ): Promise<GenerateContentResponse> {
     if (!this.codex) {
-      return withTimeout(this.ai!.models.generateContent({
+      const response = await withTimeout(this.ai!.models.generateContent({
         model: this.model,
         contents: history,
         config: { systemInstruction: SYSTEM_INSTRUCTION, tools: [HARNESS_TOOLS] },
-      }), ITERATION_TIMEOUT_MS);
+      }), ITERATION_TIMEOUT_MS).catch((error: unknown) => {
+        throw new ProviderRequestError(error instanceof Error ? error.message : String(error), { cause: error });
+      });
+      this.recordResponse(claim, history, usage, response);
+      return response;
     }
     const instruction = finalOnly
       ? 'Return the final draft or NO_SIGNALS_FOUND in text with an empty toolCalls array.'
@@ -648,16 +684,33 @@ export class AgentExecutionHarness {
       '\nThe final text must follow the SUBJECT: output format above.' +
       '\nConversation history:\n' + JSON.stringify(history),
       z.toJSONSchema(CodexTurnSchema),
-    );
-    const turn = CodexTurnSchema.parse(result.value);
-    if (finalOnly && turn.toolCalls.length > 0) throw new Error('Codex requested tools after the iteration limit.');
+    ).catch((error: unknown) => {
+      if (error instanceof CodexError && error.usage) {
+        const response = new GenerateContentResponse();
+        response.usageMetadata = {
+          promptTokenCount: error.usage.inputTokens, candidatesTokenCount: error.usage.outputTokens,
+        };
+        this.recordResponse(claim, history, usage, response);
+      }
+      throw error;
+    });
+    const response = new GenerateContentResponse();
+    response.usageMetadata = {
+      promptTokenCount: result.inputTokens,
+      candidatesTokenCount: result.outputTokens,
+    };
+    const parsed = CodexTurnSchema.safeParse(result.value);
+    if (!parsed.success || (finalOnly && parsed.data.toolCalls.length > 0)) {
+      this.recordResponse(claim, history, usage, response);
+      throw new Error(parsed.success ? 'Codex requested tools after the iteration limit.' : 'Codex returned an invalid outreach response.');
+    }
+    const turn = parsed.data;
     const calls = turn.toolCalls.map((call) => ({
       name: call.name,
       args: call.name === 'crawl_website'
         ? { url: call.url }
         : { query: call.query, ...(call.maxResults === null ? {} : { maxResults: call.maxResults }) },
     }));
-    const response = new GenerateContentResponse();
     response.candidates = [{
       content: {
         role: 'model',
@@ -666,10 +719,7 @@ export class AgentExecutionHarness {
           : [{ text: turn.text }],
       },
     }];
-    response.usageMetadata = {
-      promptTokenCount: result.inputTokens,
-      candidatesTokenCount: result.outputTokens,
-    };
+    this.recordResponse(claim, history, usage, response);
     return response;
   }
 
@@ -692,14 +742,6 @@ export class AgentExecutionHarness {
       }
     }
     return false;
-  }
-
-  private persistUsage(claim: RunClaim, usage: UsageTotals): void {
-    this.withClaim(claim, () => this.db.prepare(
-      'UPDATE agent_runs SET input_tokens = ?, output_tokens = ?, cost_usd = ? WHERE id = ?',
-    ).run(usage.inputTokens, usage.outputTokens,
-      this.provider === 'codex' ? 0 : estimateCostUsd(this.model, usage.inputTokens, usage.outputTokens),
-      claim.runId));
   }
 
   private async dispatchTool(call: FunctionCall): Promise<Record<string, unknown>> {
@@ -852,6 +894,7 @@ Value Drop angle: ${context.valueDrop}${leverageBlock}`;
       .get(runId);
 
     if (!row) throw new Error(`agent_run ${runId} not found`);
+    const usage = restoreUsage(row);
 
     return {
       id: row.id,
@@ -866,9 +909,10 @@ Value Drop angle: ${context.valueDrop}${leverageBlock}`;
       draftSubject: row.draft_subject,
       draftBody: row.draft_body,
       errorMessage: row.error_message,
-      inputTokens: row.input_tokens ?? 0,
-      outputTokens: row.output_tokens ?? 0,
-      costUsd: row.cost_usd_known ? row.cost_usd ?? 0 : null,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      costUsd: usage.missingCost > 0 ? null : usage.costUsd,
+      usage,
     };
   }
 }

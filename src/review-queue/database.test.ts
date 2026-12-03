@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openReviewDatabase } from './database';
+import { initializeReviewDatabase, openReviewDatabase } from './database';
 import { makeProfile } from './__fixtures__/factories';
 
 let directory: string;
@@ -39,7 +39,7 @@ function legacyDatabase(): string {
 test('creates the full schema and nested parent path for a fresh queue', () => {
   const db = openReviewDatabase(path.join(directory, 'new', 'nested', 'queue.db'));
   try {
-    expect(db.pragma('user_version', { simple: true })).toBe(2);
+    expect(db.pragma('user_version', { simple: true })).toBe(3);
     expect(db.prepare('SELECT draft_score, draft_violations_json FROM queue_items').all()).toEqual([]);
     expect(db.prepare('SELECT provider, billing_source, cost_usd_known FROM agent_runs').all()).toEqual([]);
   } finally { db.close(); }
@@ -109,9 +109,52 @@ test('serializes concurrent upgrades without losing rows', async () => {
   try {
     expect(db.prepare('SELECT count(*) FROM queue_items').pluck().get()).toBe(4);
     expect(db.prepare('SELECT status FROM queue_items WHERE id = ?').pluck().get(id)).toBe('drafted');
-    expect(db.pragma('user_version', { simple: true })).toBe(2);
+    expect(db.pragma('user_version', { simple: true })).toBe(3);
   } finally { db.close(); }
 }, 30_000);
+
+test('schema 2 usage migration retains legacy aggregates, ownership and history on repeated opens', () => {
+  legacyDatabase();
+  const old = openReviewDatabase(filename);
+  old.exec('ALTER TABLE agent_runs DROP COLUMN usage_json');
+  old.prepare("UPDATE agent_runs SET status='failed', input_tokens=321, output_tokens=45, cost_usd=0.002, history_json=?")
+    .run('[{"role":"user","parts":[{"text":"legacy checkpoint"}]}]');
+  old.pragma('user_version = 2');
+  const before = old.prepare('SELECT * FROM agent_runs').get();
+  const queue = old.prepare('SELECT * FROM queue_items').get();
+  old.close();
+  for (let index = 0; index < 2; index++) {
+    const migrated = openReviewDatabase(filename);
+    expect(migrated.pragma('user_version', { simple: true })).toBe(3);
+    expect(migrated.prepare('SELECT * FROM agent_runs').get()).toEqual({ ...(before as object), usage_json: null });
+    expect(migrated.prepare('SELECT * FROM queue_items').get()).toEqual(queue);
+    migrated.close();
+  }
+});
+
+test('an interrupted schema 2 migration rolls back its DDL and data before retrying', () => {
+  legacyDatabase();
+  const db = openReviewDatabase(filename);
+  try {
+    db.exec('ALTER TABLE agent_runs DROP COLUMN usage_json');
+    db.pragma('user_version = 2');
+    const before = db.prepare('SELECT * FROM agent_runs').all();
+    const columns = db.prepare('PRAGMA table_info(agent_runs)').all();
+    const original = db.exec.bind(db);
+    const exec = jest.spyOn(db, 'exec').mockImplementation((sql) => {
+      if (sql.startsWith('CREATE INDEX')) throw new Error('synthetic migration interruption');
+      return original(sql);
+    });
+    expect(() => initializeReviewDatabase(db)).toThrow('synthetic migration interruption');
+    exec.mockRestore();
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
+    expect(db.prepare('PRAGMA table_info(agent_runs)').all()).toEqual(columns);
+    expect(db.prepare('SELECT * FROM agent_runs').all()).toEqual(before);
+    initializeReviewDatabase(db);
+    expect(db.pragma('user_version', { simple: true })).toBe(3);
+    expect(db.prepare('SELECT * FROM agent_runs').all()).toEqual(before.map(row => ({ ...(row as object), usage_json: null })));
+  } finally { db.close(); }
+});
 
 test('normal draft-review CLI opens and skips an unchanged legacy draft', () => {
   legacyDatabase();
@@ -128,10 +171,10 @@ test('normal draft-review CLI opens and skips an unchanged legacy draft', () => 
 
 test('rejects unknown future schema versions without rewriting them', () => {
   const db = new Database(filename);
-  db.pragma('user_version = 3');
+  db.pragma('user_version = 4');
   db.close();
   expect(() => openReviewDatabase(filename)).toThrow('newer FinScout');
   const unchanged = new Database(filename, { readonly: true });
-  try { expect(unchanged.pragma('user_version', { simple: true })).toBe(3); }
+  try { expect(unchanged.pragma('user_version', { simple: true })).toBe(4); }
   finally { unchanged.close(); }
 });

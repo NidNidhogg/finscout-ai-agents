@@ -12,14 +12,13 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   'gemini-2.0-flash': { inputPer1M: 0.1, outputPer1M: 0.4 }, // deprecated upstream
 };
 
-const FALLBACK: ModelPricing = { inputPer1M: 0.3, outputPer1M: 2.5 };
-
 export function estimateCostUsd(
   model: string,
   inputTokens: number,
   outputTokens: number,
-): number {
-  const pricing = MODEL_PRICING[model] ?? FALLBACK;
+): number | null {
+  const pricing = MODEL_PRICING[model];
+  if (!pricing) return null;
   return (inputTokens / 1_000_000) * pricing.inputPer1M +
     (outputTokens / 1_000_000) * pricing.outputPer1M;
 }
