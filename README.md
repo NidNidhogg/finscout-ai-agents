@@ -299,14 +299,16 @@ Presents every `drafted` item sorted Tier A → B → C, then by `enqueued_at` D
 | Action | Result |
 |--------|--------|
 | ✅ Approve & Send | Requires a saved draft with a non-whitespace subject and body; `MockMailSender.send()` → status `sent` |
-| ✏️ Edit Draft | Opens VS Code (`code --wait`), falls back to `nano`; persists edits to the displayed `agent_runs` record. Available when a draft record exists. |
+| ✏️ Edit Draft | Opens VS Code (`code --wait`), falls back to `nano`; saves the displayed draft and recalculated lint results atomically. Available when a draft record exists. |
 | 🔄 Request Regeneration | Available for incomplete or missing drafts; returns the item to `reviewed` and clears its old lint results |
 | 🗑️ Reject / Discard | status `discarded` |
 | ⏭️ Skip for Now | advances to next item, no status change |
 
 Missing text is shown as a display hint and never inserted into the email. Approval stays disabled until both fields contain text. Editing can repair a legacy draft with missing fields. If no draft record exists, request regeneration and run `npx ts-node src/cli/generate-outreach.ts`; existing run history, annotations, and usage records are retained.
 
-If another session changes the draft while its review menu is open, regeneration is skipped. Reopen review to see the current version.
+Editing recalculates the score and violations using `lintDraft` and refreshes the screen immediately. Adding `[Name]` shows a placeholder warning; removing it clears the warning. Clean drafts show their score with `no violations`, including after reopening review.
+
+If another session changes the draft, its profile, or queue state, stale edits and regeneration requests are skipped. Reopen review to see the current version.
 
 Ctrl+C exits gracefully with a sent/discarded/skipped/regeneration summary.
 

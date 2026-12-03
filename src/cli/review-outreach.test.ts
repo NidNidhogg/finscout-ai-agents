@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'child_process';
@@ -9,12 +9,16 @@ import { reviewOutreach } from './review-outreach';
 import { openReviewDatabase } from '../review-queue/database';
 import { makeProfile, makeAnnotation } from '../review-queue/__fixtures__/factories';
 import type { IMailSender } from '../services/mail-sender';
+import { lintDraft } from '../services/draft-linter';
 
 jest.mock('enquirer', () => ({ prompt: jest.fn() }));
 jest.mock('child_process', () => ({ spawnSync: jest.fn() }));
 
 const promptMock = jest.mocked(prompt);
 const editorMock = jest.mocked(spawnSync);
+const CLEAN_SUBJECT = 'settlement risk';
+const CLEAN_BODY = 'Greetings,\nYour docs describe settlement. Settlement may drift. iDECP can review the architecture. Would a short review help?\nBaron';
+const PLACEHOLDER_BODY = CLEAN_BODY.replace('Your docs', 'Your [Name] docs');
 let db: Database.Database;
 let directory: string;
 let id: string;
@@ -70,6 +74,102 @@ function editTo(contents: string, ...additionalEdits: string[]): void {
     return { status: 0 } as ReturnType<typeof spawnSync>;
   });
 }
+
+function editorFileAt(index = 0): string {
+  const args = editorMock.mock.calls[index]![1] as string[];
+  return args[args.length - 1]!;
+}
+
+describe('private editor files', () => {
+  test('each edit gets a private file and removes its directory after saving', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    const files: { filename: string; fileMode: number; directoryMode: number }[] = [];
+    editorMock.mockImplementation((...args: unknown[]) => {
+      const editorArgs = args[1] as string[];
+      const filename = editorArgs[editorArgs.length - 1]!;
+      files.push({ filename, fileMode: statSync(filename).mode, directoryMode: statSync(path.dirname(filename)).mode });
+      writeFileSync(filename, 'SUBJECT: ' + CLEAN_SUBJECT + '\n\n' + CLEAN_BODY);
+      return { status: 0 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' }).mockResolvedValueOnce({ action: 'edit' })
+      .mockResolvedValueOnce({ action: 'skip' });
+
+    await reviewOutreach(db, sender);
+
+    expect(new Set(files.map(file => file.filename)).size).toBe(2);
+    for (const file of files) {
+      expect(file.fileMode & 0o077).toBe(0);
+      expect(file.directoryMode & 0o077).toBe(0);
+      expect(existsSync(file.filename)).toBe(false);
+      expect(existsSync(path.dirname(file.filename))).toBe(false);
+    }
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test('the nano fallback uses the same invocation file and cleans it up', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockReturnValueOnce({ error: new Error('code unavailable') } as ReturnType<typeof spawnSync>);
+    editorMock.mockImplementationOnce((...args: unknown[]) => {
+      const argsList = args[1] as string[];
+      writeFileSync(argsList[argsList.length - 1]!, 'SUBJECT: ' + CLEAN_SUBJECT + '\n\n' + CLEAN_BODY);
+      return { status: 0 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' }).mockResolvedValueOnce({ action: 'skip' });
+
+    await reviewOutreach(db, sender);
+
+    expect(editorMock.mock.calls.map(call => call[0])).toEqual(['code', 'nano']);
+    expect(editorFileAt(0)).toBe(editorFileAt(1));
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+  });
+
+  test('an unsuccessful editor cannot save partial contents and leaves no temporary file', async () => {
+    const runId = addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockImplementation((...args: unknown[]) => {
+      const argsList = args[1] as string[];
+      writeFileSync(argsList[argsList.length - 1]!, 'SUBJECT: partial change\n\n' + PLACEHOLDER_BODY);
+      return { status: 1 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' });
+
+    await expect(reviewOutreach(db, sender)).rejects.toMatchObject({ message: expect.stringContaining('Editor') });
+
+    expect(db.prepare('SELECT draft_subject, draft_body FROM agent_runs WHERE id = ?').get(runId))
+      .toEqual({ draft_subject: CLEAN_SUBJECT, draft_body: CLEAN_BODY });
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test('a read failure still removes the invocation directory', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockImplementation((...args: unknown[]) => {
+      const argsList = args[1] as string[];
+      unlinkSync(argsList[argsList.length - 1]!);
+      return { status: 0 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' });
+
+    await expect(reviewOutreach(db, sender)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+  });
+
+  test('failure to launch both editors removes the file without saving', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockReturnValueOnce({ error: new Error('code unavailable') } as ReturnType<typeof spawnSync>)
+      .mockReturnValueOnce({ error: new Error('nano unavailable') } as ReturnType<typeof spawnSync>);
+    promptMock.mockResolvedValueOnce({ action: 'edit' });
+
+    await expect(reviewOutreach(db, sender)).rejects.toMatchObject({ message: 'nano unavailable' });
+
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+});
 
 test.each([
   ['both null', null, null],
@@ -268,6 +368,135 @@ test('interrupting review leaves an incomplete draft available', async () => {
   await reviewOutreach(db, sender);
   expect(queueStatus()).toBe('drafted');
   expect(sender.send).not.toHaveBeenCalled();
+});
+
+describe('lint results after editing', () => {
+  test('adding a placeholder saves its score and warning and refreshes the screen', async () => {
+    const runId = addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    db.prepare("UPDATE queue_items SET draft_score = 1, draft_violations_json = '[]'").run();
+    editTo('SUBJECT: ' + CLEAN_SUBJECT + '\n\n' + PLACEHOLDER_BODY);
+    promptMock.mockResolvedValueOnce({ action: 'edit' }).mockResolvedValueOnce({ action: 'skip' });
+
+    await reviewOutreach(db, sender);
+
+    const row = db.prepare('SELECT draft_score, draft_violations_json FROM queue_items').get() as {
+      draft_score: number; draft_violations_json: string;
+    };
+    expect(row.draft_score).toBe(0.6);
+    expect(JSON.parse(row.draft_violations_json)).toEqual([
+      expect.objectContaining({ rule: 'no_placeholders', severity: 'hard' }),
+    ]);
+    expect(db.prepare('SELECT draft_subject, draft_body FROM agent_runs WHERE id = ?').get(runId))
+      .toEqual({ draft_subject: CLEAN_SUBJECT, draft_body: PLACEHOLDER_BODY });
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/LINT 0\.60.*no_placeholders/));
+    expect(queueStatus()).toBe('drafted');
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test('removing a placeholder clears the warning immediately and survives reopening review', async () => {
+    addRun(CLEAN_SUBJECT, PLACEHOLDER_BODY);
+    const result = lintDraft({ subject: CLEAN_SUBJECT, body: PLACEHOLDER_BODY }, makeProfile({ id }));
+    db.prepare('UPDATE queue_items SET draft_score = ?, draft_violations_json = ?')
+      .run(result.score, JSON.stringify(result.violations));
+    editTo('SUBJECT: ' + CLEAN_SUBJECT + '\n\n' + CLEAN_BODY);
+    promptMock.mockResolvedValueOnce({ action: 'edit' }).mockResolvedValueOnce({ action: 'skip' });
+
+    await reviewOutreach(db, sender);
+
+    expect(db.prepare('SELECT draft_score, draft_violations_json FROM queue_items').get())
+      .toEqual({ draft_score: 1, draft_violations_json: '[]' });
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/LINT 1\.00.*no violations/));
+
+    jest.mocked(console.log).mockClear();
+    promptMock.mockReset().mockResolvedValueOnce({ action: 'skip' });
+    await reviewOutreach(db, sender);
+
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/LINT 1\.00.*no violations/));
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('no_placeholders'));
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test('a lint metadata write failure rolls back the edited text and score together', async () => {
+    const runId = addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    db.prepare("UPDATE queue_items SET draft_score = 1, draft_violations_json = '[]'").run();
+    const originalRun = db.prepare('SELECT * FROM agent_runs WHERE id = ?').get(runId);
+    const originalQueue = db.prepare('SELECT * FROM queue_items').get();
+    db.exec(`CREATE TRIGGER reject_lint BEFORE UPDATE OF draft_score ON queue_items
+      BEGIN SELECT RAISE(ABORT, 'lint metadata rejected'); END`);
+    editTo('SUBJECT: changed subject\n\n' + PLACEHOLDER_BODY);
+    promptMock.mockResolvedValueOnce({ action: 'edit' });
+
+    await expect(reviewOutreach(db, sender)).rejects.toMatchObject({ message: 'lint metadata rejected' });
+
+    expect(db.prepare('SELECT * FROM agent_runs WHERE id = ?').get(runId)).toEqual(originalRun);
+    expect(db.prepare('SELECT * FROM queue_items').get()).toEqual(originalQueue);
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['subject', '', CLEAN_BODY, 0.6, 'subject_present'],
+    ['body', CLEAN_SUBJECT, '', 0, 'salutation_present'],
+  ] as const)('an empty edited %s gets fresh lint results and remains blocked', async (_label, subject, body, score, rule) => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    db.prepare("UPDATE queue_items SET draft_score = 1, draft_violations_json = '[]'").run();
+    editTo('SUBJECT: ' + subject + '\n\n' + body);
+    promptMock.mockResolvedValueOnce({ action: 'edit' })
+      .mockResolvedValueOnce({ action: 'send' }).mockResolvedValueOnce({ action: 'skip' });
+
+    await reviewOutreach(db, sender);
+
+    const row = db.prepare('SELECT draft_score, draft_violations_json FROM queue_items').get() as {
+      draft_score: number; draft_violations_json: string;
+    };
+    expect(row.draft_score).toBe(score);
+    expect(JSON.parse(row.draft_violations_json)).toContainEqual(expect.objectContaining({ rule }));
+    expect(choicesAt(1).find(choice => choice.name === 'send')?.disabled).toBeTruthy();
+    expect(queueStatus()).toBe('drafted');
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test.each(['same run', 'replacement run', 'active generation', 'changed profile'])(
+    'does not save over a %s changed while the editor was open', async (change) => {
+      const runId = addRun(CLEAN_SUBJECT, CLEAN_BODY);
+      const peer = openReviewDatabase(db.name);
+      let updatedQueue: unknown;
+      let updatedRuns: unknown;
+      editorMock.mockImplementation((...args: unknown[]) => {
+        if (change === 'same run') {
+          peer.prepare('UPDATE agent_runs SET draft_subject = ? WHERE id = ?').run('newer subject', runId);
+        } else if (change === 'replacement run') {
+          const replacementId = addRun('replacement subject', CLEAN_BODY, peer);
+          peer.prepare('UPDATE queue_items SET agent_run_id = ?').run(replacementId);
+        } else if (change === 'active generation') {
+          peer.prepare("UPDATE queue_items SET status = 'agent-running', agent_run_token = 'new-owner'").run();
+        } else {
+          const profile = JSON.parse(peer.prepare('SELECT profile_json FROM queue_items').pluck().get() as string);
+          profile.team.founders = [{ name: 'Alice Example' }];
+          peer.prepare('UPDATE queue_items SET profile_json = ?').run(JSON.stringify(profile));
+        }
+        peer.prepare("UPDATE queue_items SET draft_score = 0.9, draft_violations_json = '[]'").run();
+        updatedQueue = peer.prepare('SELECT * FROM queue_items').get();
+        updatedRuns = peer.prepare('SELECT * FROM agent_runs ORDER BY rowid').all();
+        const editorArgs = args[1] as string[];
+        writeFileSync(editorArgs[editorArgs.length - 1]!, 'SUBJECT: stale edit\n\n' + PLACEHOLDER_BODY);
+        return { status: 0 } as ReturnType<typeof spawnSync>;
+      });
+      promptMock.mockResolvedValueOnce({ action: 'edit' }).mockResolvedValueOnce({ action: 'send' });
+
+      try {
+        await reviewOutreach(db, sender);
+
+        expect(db.prepare('SELECT * FROM queue_items').get()).toEqual(updatedQueue);
+        expect(db.prepare('SELECT * FROM agent_runs ORDER BY rowid').all()).toEqual(updatedRuns);
+        expect(sender.send).not.toHaveBeenCalled();
+        expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Edits were not saved'));
+      } finally {
+        peer.close();
+      }
+    },
+  );
 });
 
 describe('regeneration from a stale review session', () => {

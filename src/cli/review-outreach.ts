@@ -25,6 +25,8 @@ import { EnrichedProfileSchema } from '../schema/enrichedProfile';
 import type { ReviewAnnotation } from '../schema/enrichedProfile';
 import { MockMailSender } from '../services/mail-sender';
 import type { EmailDraft, IMailSender } from '../services/mail-sender';
+import { lintDraft } from '../services/draft-linter';
+import type { DraftLintResult, DraftViolation } from '../services/draft-linter';
 
 // ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -65,7 +67,7 @@ interface DraftedRow {
   draft_violations_json: string | null;
 }
 
-type CurrentDraftRow = Pick<DraftedRow, 'draft_run_id' | 'draft_subject' | 'draft_body'> & {
+type CurrentDraftRow = Pick<DraftedRow, 'draft_run_id' | 'draft_subject' | 'draft_body' | 'profile_json'> & {
   status: string;
 };
 
@@ -73,12 +75,19 @@ interface DraftedItem {
   id:           string;
   draftRunId:   string | null;
   profile:      ReturnType<typeof EnrichedProfileSchema.parse>;
+  profileJson:  string;
   tier:         string | null;
   tierReason:   string | null;
   draftSubject: string;
   draftBody:    string;
   lintScore:    number | null;
-  lintViolations: { rule: string; severity: string; detail: string }[];
+  lintViolations: DraftViolation[];
+}
+
+interface EditedDraft {
+  subject: string;
+  body: string;
+  lint: DraftLintResult;
 }
 
 // ── Display ────────────────────────────────────────────────────────────────────
@@ -101,24 +110,27 @@ function draftText(value: string | null, legacyHint: string): string {
   return value?.trim() === legacyHint ? '' : value ?? '';
 }
 
-function requestRegenerationIfUnchanged(db: Database.Database, item: DraftedItem): boolean {
-  if (!approvalBlockReason(item)) return false;
-  // Hold the write reservation while checking the displayed version and changing state.
-  return db.transaction(() => {
-    const current = db.prepare<[string], CurrentDraftRow>(`
-      SELECT qi.status, ar.id AS draft_run_id, ar.draft_subject, ar.draft_body
+function matchesDisplayedDraft(db: Database.Database, item: DraftedItem): boolean {
+  const current = db.prepare<[string], CurrentDraftRow>(`
+      SELECT qi.status, qi.profile_json, ar.id AS draft_run_id, ar.draft_subject, ar.draft_body
         FROM queue_items qi
         LEFT JOIN agent_runs ar ON ar.id = (
           SELECT id FROM agent_runs WHERE queue_item_id = qi.id
            ORDER BY started_at DESC, rowid DESC LIMIT 1
         )
        WHERE qi.id = ?
-    `).get(item.id);
-    if (!current || current.status !== 'drafted' || current.draft_run_id !== item.draftRunId ||
-        draftText(current.draft_subject, LEGACY_SUBJECT_HINT) !== item.draftSubject ||
-        draftText(current.draft_body, LEGACY_BODY_HINT) !== item.draftBody) {
-      return false;
-    }
+  `).get(item.id);
+  return Boolean(current && current.status === 'drafted' && current.draft_run_id === item.draftRunId &&
+    current.profile_json === item.profileJson &&
+    draftText(current.draft_subject, LEGACY_SUBJECT_HINT) === item.draftSubject &&
+    draftText(current.draft_body, LEGACY_BODY_HINT) === item.draftBody);
+}
+
+function requestRegenerationIfUnchanged(db: Database.Database, item: DraftedItem): boolean {
+  if (!approvalBlockReason(item)) return false;
+  // Hold the write reservation while checking the displayed version and changing state.
+  return db.transaction(() => {
+    if (!matchesDisplayedDraft(db, item)) return false;
     return db.prepare(`
       UPDATE queue_items
          SET status = 'reviewed', draft_score = NULL, draft_violations_json = NULL
@@ -172,11 +184,14 @@ function displayItem(item: DraftedItem, index: number, total: number): void {
     );
   }
   console.log(HRULE);
-  if (item.lintScore !== null && item.lintViolations.length > 0) {
-    const badge = item.lintScore < 0.7 ? A.red : A.yellow;
+  if (item.lintScore !== null) {
+    const hasViolations = item.lintViolations.length > 0;
+    const badge = item.lintScore < 0.7 ? A.red : hasViolations ? A.yellow : A.green;
     console.log(
-      `  ⚠️   ${badge}LINT ${item.lintScore.toFixed(2)}${A.reset}  ` +
-      item.lintViolations.map((v) => `${A.dim}${v.rule}${A.reset}`).join(' · '),
+      `  ${hasViolations ? '⚠️' : '✓'}   ${badge}LINT ${item.lintScore.toFixed(2)}${A.reset}  ` +
+      (hasViolations
+        ? item.lintViolations.map((v) => `${A.dim}${v.rule}${A.reset}`).join(' · ')
+        : 'no violations'),
     );
   }
   const blocked = approvalBlockReason(item);
@@ -192,30 +207,38 @@ function displayItem(item: DraftedItem, index: number, total: number): void {
 
 // ── Editor ─────────────────────────────────────────────────────────────────────
 
-function runEditor(db: Database.Database, item: DraftedItem): { subject: string; body: string } {
-  const tmpFile = path.join(os.tmpdir(), `idec-draft-${item.id.slice(0, 8)}.txt`);
-
-  fs.writeFileSync(
-    tmpFile,
-    `SUBJECT: ${item.draftSubject}\n\n${item.draftBody}`,
-    'utf-8',
-  );
-
-  // Try VS Code first (--wait blocks until the tab is closed), fall back to nano.
-  let usedEditor = 'code';
+function readEditedDraft(item: DraftedItem): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'finscout-draft-'));
+  const tmpFile = path.join(directory, 'draft.txt');
   try {
-    console.log(`\n  Opening ${A.bold}VS Code${A.reset}…  (save and close the tab to apply)\n`);
-    const result = spawnSync('code', ['--wait', tmpFile], { stdio: 'inherit' });
-    if (result.error) throw result.error;
-  } catch {
-    usedEditor = 'nano';
-    console.log(`\n  VS Code unavailable — opening ${A.bold}nano${A.reset}…  (Ctrl+X to save and exit)\n`);
-    spawnSync('nano', [tmpFile], { stdio: 'inherit' });
-  }
-  void usedEditor;
+    fs.writeFileSync(
+      tmpFile,
+      `SUBJECT: ${item.draftSubject}\n\n${item.draftBody}`,
+      { encoding: 'utf-8', mode: 0o600, flag: 'wx' },
+    );
 
-  const updated = fs.readFileSync(tmpFile, 'utf-8');
-  try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+    // Try VS Code first (--wait blocks until the tab is closed), fall back to nano.
+    let result: ReturnType<typeof spawnSync>;
+    try {
+      console.log(`\n  Opening ${A.bold}VS Code${A.reset}…  (save and close the tab to apply)\n`);
+      result = spawnSync('code', ['--wait', tmpFile], { stdio: 'inherit' });
+      if (result.error) throw result.error;
+    } catch {
+      console.log(`\n  VS Code unavailable — opening ${A.bold}nano${A.reset}…  (Ctrl+X to save and exit)\n`);
+      result = spawnSync('nano', [tmpFile], { stdio: 'inherit' });
+    }
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      throw new Error('Editor exited before completing; changes were not saved.');
+    }
+    return fs.readFileSync(tmpFile, 'utf-8');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function runEditor(db: Database.Database, item: DraftedItem): EditedDraft | null {
+  const updated = readEditedDraft(item);
 
   const lines = updated.split('\n');
   const subjectIdx = lines.findIndex((l) => l.toLowerCase().startsWith('subject:'));
@@ -234,15 +257,23 @@ function runEditor(db: Database.Database, item: DraftedItem): { subject: string;
     LEGACY_BODY_HINT,
   );
 
-  // Save exactly the draft displayed to the reviewer.
-  const saved = db.prepare(`
-    UPDATE agent_runs
-       SET draft_subject = ?, draft_body = ?
-     WHERE id = ? AND queue_item_id = ?
-  `).run(newSubject, newBody, item.draftRunId, item.id);
-  if (saved.changes !== 1) throw new Error('The saved draft is no longer available. Reopen review.');
+  const lint = lintDraft({ subject: newSubject, body: newBody }, item.profile);
+  const saved = db.transaction(() => {
+    if (!matchesDisplayedDraft(db, item)) return false;
+    const text = db.prepare(`
+      UPDATE agent_runs SET draft_subject = ?, draft_body = ?
+       WHERE id = ? AND queue_item_id = ?
+    `).run(newSubject, newBody, item.draftRunId, item.id);
+    if (text.changes !== 1) throw new Error('The saved draft is no longer available. Reopen review.');
+    const metadata = db.prepare(`
+      UPDATE queue_items SET draft_score = ?, draft_violations_json = ?
+       WHERE id = ? AND status = 'drafted'
+    `).run(lint.score, JSON.stringify(lint.violations), item.id);
+    if (metadata.changes !== 1) throw new Error('The draft is no longer available for review.');
+    return true;
+  }).immediate();
 
-  return { subject: newSubject, body: newBody };
+  return saved ? { subject: newSubject, body: newBody, lint } : null;
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────────
@@ -306,13 +337,14 @@ export async function reviewOutreach(
         id:           row.id,
         draftRunId:   row.draft_run_id,
         profile,
+        profileJson:  row.profile_json,
         tier,
         tierReason,
         draftSubject: draftText(row.draft_subject, LEGACY_SUBJECT_HINT),
         draftBody:    draftText(row.draft_body, LEGACY_BODY_HINT),
         lintScore:    row.draft_score,
         lintViolations: row.draft_violations_json
-          ? (JSON.parse(row.draft_violations_json) as { rule: string; severity: string; detail: string }[])
+          ? (JSON.parse(row.draft_violations_json) as DraftViolation[])
           : [],
       };
     });
@@ -408,7 +440,15 @@ export async function reviewOutreach(
           continue;
         }
         const updated = runEditor(db, item);
-        item = { ...item, draftSubject: updated.subject, draftBody: updated.body };
+        if (!updated) {
+          skipped++;
+          console.log('[review-outreach] Draft changed. Edits were not saved; reopen review to see the current version.');
+          break;
+        }
+        item = {
+          ...item, draftSubject: updated.subject, draftBody: updated.body,
+          lintScore: updated.lint.score, lintViolations: updated.lint.violations,
+        };
         // `continue` re-enters the while loop → re-renders with updated draft
         continue;
       }
