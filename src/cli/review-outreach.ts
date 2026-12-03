@@ -90,6 +90,10 @@ function approvalBlockReason(item: DraftedItem): string | undefined {
   return undefined;
 }
 
+function draftText(value: string | null, legacyHint: string): string {
+  return value?.trim() === legacyHint ? '' : value ?? '';
+}
+
 function displayItem(item: DraftedItem, index: number, total: number): void {
   const { profile, tier, tierReason, draftSubject, draftBody } = item;
   const co = profile.company;
@@ -263,8 +267,8 @@ export async function reviewOutreach(
         profile,
         tier,
         tierReason,
-        draftSubject: row.draft_subject ?? '',
-        draftBody:    row.draft_body ?? '',
+        draftSubject: draftText(row.draft_subject, '(no draft — re-run generate-outreach)'),
+        draftBody:    draftText(row.draft_body, '(no draft body — re-run generate-outreach to produce outreach copy for this lead)'),
         lintScore:    row.draft_score,
         lintViolations: row.draft_violations_json
           ? (JSON.parse(row.draft_violations_json) as { rule: string; severity: string; detail: string }[])

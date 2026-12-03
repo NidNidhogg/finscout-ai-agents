@@ -69,7 +69,7 @@ Regression checks cover two database connections, late successes and failures, c
 
 Legacy draft approval protection is implemented on `fix/empty-draft-approval`. Missing subject and body values remain empty in the review data; hints are display-only. Review disables approval and checks it again before calling the sender. Edits save to the displayed run and can restore approval. Incomplete drafts, including items without an agent run, can request regeneration: the item returns to `reviewed`, its lint results are cleared, and prior runs, usage, profiles, and annotations are retained. Run the normal generation CLI to produce the replacement draft. Recalculating lint after editing remains a separate task.
 
-Validation passed 542 tests across 34 suites, the build, and lint with zero warnings. Interactive `npm run review` trials on temporary synthetic queues confirmed disabled approval, filling and saving both fields through a fixture editor, approval through the real `MockMailSender`, and regeneration of an item without a draft record. These trials made no model requests and sent no real email.
+Validation passed 544 tests across 34 suites, the build, and lint with zero warnings. Regression coverage also treats display hints saved by older editors as missing text. Interactive `npm run review` trials on temporary synthetic queues confirmed disabled approval, filling and saving both fields through a fixture editor, approval through the real `MockMailSender`, and regeneration of an item without a draft record. These trials made no model requests and sent no real email.
 
 | Task | Change | Acceptance criteria |
 |---|---|---|

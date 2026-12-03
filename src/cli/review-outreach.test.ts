@@ -73,6 +73,8 @@ test.each([
   ['empty body', 'subject', ''],
   ['whitespace subject', ' \t\r\n', 'A complete body.'],
   ['whitespace body', 'subject', ' \t\r\n'],
+  ['stored legacy subject hint', '(no draft — re-run generate-outreach)', 'A complete body.'],
+  ['stored legacy body hint', 'subject', ' (no draft body — re-run generate-outreach to produce outreach copy for this lead)\n'],
 ] as const)('blocks approval with %s even if the send action is returned', async (_label, subject, body) => {
   const runId = addRun(subject, body);
   promptMock.mockResolvedValueOnce({ action: 'send' }).mockResolvedValueOnce({ action: 'skip' });
