@@ -62,10 +62,11 @@ function choicesAt(index: number): { name: string; disabled?: boolean | string }
   }).choices;
 }
 
-function editTo(contents: string): void {
+function editTo(contents: string, ...additionalEdits: string[]): void {
+  const edits = [contents, ...additionalEdits];
   editorMock.mockImplementation((...args: unknown[]) => {
     const editorArgs = args[1] as string[];
-    writeFileSync(editorArgs[editorArgs.length - 1]!, contents);
+    writeFileSync(editorArgs[editorArgs.length - 1]!, edits.shift()!);
     return { status: 0 } as ReturnType<typeof spawnSync>;
   });
 }
@@ -140,6 +141,68 @@ test('editing fills a legacy draft, persists it, and enables approval', async ()
     .toEqual({ draft_subject: 'repaired subject', draft_body: 'A complete repaired body.' });
   expect(db.prepare('SELECT draft_subject FROM agent_runs WHERE id = ?').pluck().get(olderRun))
     .toBe('older subject');
+  expect(sender.send).toHaveBeenCalledWith(expect.objectContaining({
+    subject: 'repaired subject', body: 'A complete repaired body.',
+  }), expect.anything());
+  expect(queueStatus()).toBe('sent');
+});
+
+test('a legacy subject hint saved by the editor stays missing and cannot be sent', async () => {
+  const runId = addRun('original subject', 'Original body.');
+  editTo('SUBJECT: (no draft — re-run generate-outreach)\n\nOriginal body.');
+  promptMock.mockResolvedValueOnce({ action: 'edit' })
+    .mockResolvedValueOnce({ action: 'send' })
+    .mockResolvedValueOnce({ action: 'skip' });
+
+  await reviewOutreach(db, sender);
+
+  expect(db.prepare('SELECT draft_subject, draft_body FROM agent_runs WHERE id = ?').get(runId))
+    .toEqual({ draft_subject: '', draft_body: 'Original body.' });
+  expect(choicesAt(1).find(choice => choice.name === 'send')?.disabled).toBeTruthy();
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining('(missing subject)'));
+  expect(sender.send).not.toHaveBeenCalled();
+  expect(queueStatus()).toBe('drafted');
+});
+
+test('a legacy body hint saved by the editor stays missing and cannot be sent', async () => {
+  const runId = addRun('original subject', 'Original body.');
+  editTo('SUBJECT: original subject\n\n \t(no draft body — re-run generate-outreach to produce outreach copy for this lead)\n');
+  promptMock.mockResolvedValueOnce({ action: 'edit' })
+    .mockResolvedValueOnce({ action: 'send' })
+    .mockResolvedValueOnce({ action: 'skip' });
+
+  await reviewOutreach(db, sender);
+
+  expect(db.prepare('SELECT draft_subject, draft_body FROM agent_runs WHERE id = ?').get(runId))
+    .toEqual({ draft_subject: 'original subject', draft_body: '' });
+  expect(choicesAt(1).find(choice => choice.name === 'send')?.disabled).toBeTruthy();
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining('(missing body)'));
+  expect(sender.send).not.toHaveBeenCalled();
+  expect(queueStatus()).toBe('drafted');
+});
+
+test('a second edit replaces saved legacy hints with a complete draft and restores approval', async () => {
+  const runId = addRun(null, null);
+  editTo(
+    'SUBJECT: (no draft — re-run generate-outreach)\n\n(no draft body — re-run generate-outreach to produce outreach copy for this lead)',
+    'SUBJECT: repaired subject\n\nA complete repaired body.',
+  );
+  let afterHints: unknown;
+  promptMock.mockResolvedValueOnce({ action: 'edit' })
+    .mockImplementationOnce(async () => {
+      afterHints = db.prepare('SELECT draft_subject, draft_body FROM agent_runs WHERE id = ?').get(runId);
+      return { action: 'edit' };
+    })
+    .mockResolvedValueOnce({ action: 'send' });
+
+  await reviewOutreach(db, sender);
+
+  expect(afterHints).toEqual({ draft_subject: '', draft_body: '' });
+  expect(choicesAt(1).find(choice => choice.name === 'send')?.disabled).toBeTruthy();
+  expect(choicesAt(2).find(choice => choice.name === 'send')?.disabled).toBe(false);
+  expect(db.prepare('SELECT draft_subject, draft_body FROM agent_runs WHERE id = ?').get(runId))
+    .toEqual({ draft_subject: 'repaired subject', draft_body: 'A complete repaired body.' });
+  expect(sender.send).toHaveBeenCalledTimes(1);
   expect(sender.send).toHaveBeenCalledWith(expect.objectContaining({
     subject: 'repaired subject', body: 'A complete repaired body.',
   }), expect.anything());

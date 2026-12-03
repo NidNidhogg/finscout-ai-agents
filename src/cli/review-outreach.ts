@@ -90,7 +90,8 @@ const LEGACY_BODY_HINT = '(no draft body — re-run generate-outreach to produce
 
 function approvalBlockReason(item: DraftedItem): string | undefined {
   if (!item.draftRunId) return 'No saved draft. Request regeneration first.';
-  if (!item.draftSubject.trim() || !item.draftBody.trim()) {
+  if (!draftText(item.draftSubject, LEGACY_SUBJECT_HINT).trim() ||
+      !draftText(item.draftBody, LEGACY_BODY_HINT).trim()) {
     return 'Draft incomplete. Add a subject and body before approving, or request regeneration.';
   }
   return undefined;
@@ -127,7 +128,9 @@ function requestRegenerationIfUnchanged(db: Database.Database, item: DraftedItem
 }
 
 function displayItem(item: DraftedItem, index: number, total: number): void {
-  const { profile, tier, tierReason, draftSubject, draftBody } = item;
+  const { profile, tier, tierReason } = item;
+  const draftSubject = draftText(item.draftSubject, LEGACY_SUBJECT_HINT);
+  const draftBody = draftText(item.draftBody, LEGACY_BODY_HINT);
   const co = profile.company;
 
   // Derive a display anchor: verified handle if available, else bare domain.
@@ -217,13 +220,19 @@ function runEditor(db: Database.Database, item: DraftedItem): { subject: string;
   const lines = updated.split('\n');
   const subjectIdx = lines.findIndex((l) => l.toLowerCase().startsWith('subject:'));
   const subjectLine = subjectIdx >= 0 ? lines[subjectIdx] : null;
-  const newSubject = subjectLine
-    ? subjectLine.replace(/^subject:\s*/i, '').trim()
-    : item.draftSubject;
-  const newBody = (subjectIdx >= 0 ? lines.slice(subjectIdx + 1) : lines)
-    .join('\n')
-    .replace(/^\n+/, '')
-    .trim();
+  const newSubject = draftText(
+    subjectLine
+      ? subjectLine.replace(/^subject:\s*/i, '').trim()
+      : item.draftSubject,
+    LEGACY_SUBJECT_HINT,
+  );
+  const newBody = draftText(
+    (subjectIdx >= 0 ? lines.slice(subjectIdx + 1) : lines)
+      .join('\n')
+      .replace(/^\n+/, '')
+      .trim(),
+    LEGACY_BODY_HINT,
+  );
 
   // Save exactly the draft displayed to the reviewer.
   const saved = db.prepare(`
