@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { z } from 'zod';
-import { getAIModel } from '../config/ai-provider';
+import { assertTaskBillingAllowed, getAIModel, getAIProvider } from '../config/ai-provider';
 import type { AIProvider } from '../config/ai-provider';
 import { CodexClient } from '../services/CodexClient';
 
@@ -72,13 +72,15 @@ function normaliseFounder(f: Record<string, unknown>): FounderSignal {
 export async function extractFounders(
   markdown: string,
   geminiApiKey: string | undefined,
-  provider: AIProvider = 'gemini',
+  provider: AIProvider = getAIProvider('founders'),
 ): Promise<FounderSignal[]> {
+  assertTaskBillingAllowed('founders', provider);
   if (!markdown) return [];
+  const model = getAIModel(provider, 'founders');
 
   const generate = (prompt: string) =>
     new GoogleGenAI({ apiKey: geminiApiKey }).models.generateContent({
-      model: getAIModel(provider),
+      model,
       contents: prompt,
       config: {
         temperature: 0,
@@ -129,7 +131,6 @@ ${markdown}`;
       linkedinUrl: z.string(), githubUrl: z.string(), bioSnippet: z.string(),
       isFoundingEngineer: z.boolean(),
     })) });
-    const model = getAIModel(provider);
     const result = await new CodexClient({
       model: model === 'codex-default' ? undefined : model,
     }).generate(prompt + '\nUse no native CLI tools.', z.toJSONSchema(schema));
