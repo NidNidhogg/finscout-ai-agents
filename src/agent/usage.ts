@@ -63,11 +63,15 @@ export function addResponseUsage(
 }
 
 export function formatUsageReport(db: Database.Database): string {
-  const rows = db.prepare<[], UsageRow & { status: string }>('SELECT * FROM agent_runs').all();
+  const rows = db.prepare<[], UsageRow & { status: string }>(`
+    SELECT input_tokens, output_tokens, cost_usd, cost_usd_known, usage_json, status FROM agent_runs
+  `).iterate();
   const totals = emptyUsage();
   let legacy = 0;
+  let runs = 0;
   const states: Record<string, number> = {};
   for (const row of rows) {
+    runs++;
     const usage = restoreUsage(row);
     totals.inputTokens = add(totals.inputTokens, usage.inputTokens);
     totals.outputTokens = add(totals.outputTokens, usage.outputTokens);
@@ -81,7 +85,7 @@ export function formatUsageReport(db: Database.Database): string {
   }
   return [
     'USAGE — all agent runs (including discarded and interrupted work)',
-    `  Runs: ${rows.length}; recorded responses: ${totals.responses}; legacy aggregates: ${legacy}`,
+    `  Runs: ${runs}; recorded responses: ${totals.responses}; legacy aggregates: ${legacy}`,
     `  Run states: ${Object.entries(states).map(([state, count]) => state + '=' + count).join(', ') || 'none'}`,
     `  Measured tokens: ${totals.inputTokens ?? 'unknown'} input + ${totals.outputTokens ?? 'unknown'} output`,
     `  Known API cost estimate: ${totals.costUsd === null ? 'unknown' : '$' + totals.costUsd.toFixed(8)}`,

@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openReviewDatabase } from './database';
+import { initializeReviewDatabase, openReviewDatabase } from './database';
 import { makeProfile } from './__fixtures__/factories';
 
 let directory: string;
@@ -130,6 +130,30 @@ test('schema 2 usage migration retains legacy aggregates, ownership and history 
     expect(migrated.prepare('SELECT * FROM queue_items').get()).toEqual(queue);
     migrated.close();
   }
+});
+
+test('an interrupted schema 2 migration rolls back its DDL and data before retrying', () => {
+  legacyDatabase();
+  const db = openReviewDatabase(filename);
+  try {
+    db.exec('ALTER TABLE agent_runs DROP COLUMN usage_json');
+    db.pragma('user_version = 2');
+    const before = db.prepare('SELECT * FROM agent_runs').all();
+    const columns = db.prepare('PRAGMA table_info(agent_runs)').all();
+    const original = db.exec.bind(db);
+    const exec = jest.spyOn(db, 'exec').mockImplementation((sql) => {
+      if (sql.startsWith('CREATE INDEX')) throw new Error('synthetic migration interruption');
+      return original(sql);
+    });
+    expect(() => initializeReviewDatabase(db)).toThrow('synthetic migration interruption');
+    exec.mockRestore();
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
+    expect(db.prepare('PRAGMA table_info(agent_runs)').all()).toEqual(columns);
+    expect(db.prepare('SELECT * FROM agent_runs').all()).toEqual(before);
+    initializeReviewDatabase(db);
+    expect(db.pragma('user_version', { simple: true })).toBe(3);
+    expect(db.prepare('SELECT * FROM agent_runs').all()).toEqual(before.map(row => ({ ...(row as object), usage_json: null })));
+  } finally { db.close(); }
 });
 
 test('normal draft-review CLI opens and skips an unchanged legacy draft', () => {

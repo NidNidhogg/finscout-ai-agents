@@ -88,6 +88,8 @@ Usage across attempts is implemented on `feat/usage-across-attempts`. Schema ver
 
 `generate-outreach.ts` and `review-stats.ts` report persisted totals across all agent runs, including discarded, failed, and unfinished work. They show measured token subtotals, available API cost estimates, response counts, and missing metrics. Unavailable tokens, subscription monetary costs, and prices for unknown models remain unknown. Reported zero is distinct from missing usage. The compatibility token and cost columns remain populated, but their old zero defaults do not prove measured zero.
 
+Resumption preserves the original error type after saving failure state. Invalid JSON, invalid outreach structure, and incomplete draft responses fail that lead while the CLI continues the batch. Provider request, authentication, quota, runtime configuration, and provider/model mismatch errors stop the batch. Recorded usage is retained in both cases. Usage reports iterate only the required metrics columns instead of materializing conversation histories and drafts in memory.
+
 Migration preserves previous aggregates, history, draft text, and ownership fields without reconstructing individual responses or inventing unavailable usage. Legacy aggregates are identified separately; only responses recorded by the new checkpoint format contribute to its response count. Stop older workers before upgrading. Requests whose response never reaches a durable checkpoint can consume unreported provider usage; reports are recorded subtotals, not a billing statement. Founder extraction, provider selection, and billing integrations remain under stage 5.
 
 ## 5. Extend provider selection to all tasks

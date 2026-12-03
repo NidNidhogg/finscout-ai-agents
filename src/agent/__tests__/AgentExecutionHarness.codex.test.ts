@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { AgentExecutionHarness, NO_SIGNALS_SENTINEL } from '../AgentExecutionHarness';
+import { AgentExecutionHarness, NO_SIGNALS_SENTINEL, ProviderRequestError } from '../AgentExecutionHarness';
 import { CodexClient, CodexError } from '../../services/CodexClient';
 import { createReviewQueue } from '../../review-queue/ReviewQueue';
 import { makeProfile } from '../../review-queue/__fixtures__/factories';
@@ -91,4 +91,14 @@ test('records completed usage carried by an adapter validation error', async () 
     .rejects.toThrow('invalid structured response');
   expect(db.prepare('SELECT input_tokens,output_tokens,cost_usd_known FROM agent_runs').get())
     .toEqual({ input_tokens: 17, output_tokens: 3, cost_usd_known: 0 });
+});
+
+test('resuming with a different model raises a configuration error without changing saved usage', async () => {
+  generate.mockRejectedValueOnce(new CodexError('fixture quota'));
+  await expect(new AgentExecutionHarness({ db, provider: 'codex' }).run(id, context)).rejects.toThrow('fixture quota');
+  const before = db.prepare('SELECT * FROM agent_runs').get();
+  await expect(new AgentExecutionHarness({ db, provider: 'codex', model: 'different-model' }).resumeIfIncomplete(id))
+    .rejects.toBeInstanceOf(ProviderRequestError);
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(db.prepare('SELECT * FROM agent_runs').get()).toEqual(before);
 });

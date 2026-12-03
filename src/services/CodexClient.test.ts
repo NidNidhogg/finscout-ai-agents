@@ -28,7 +28,7 @@ beforeEach(() => {
     'if (process.env.CODEX_TEST_MODE === "timeout") { setInterval(() => {}, 1000); } else {',
     '  if (process.env.CODEX_TEST_MODE === "quota") { console.error("429 quota exhausted"); process.exit(1); }',
     '  const reply = args[args.indexOf("--output-last-message") + 1];',
-    '  fs.writeFileSync(reply, process.env.CODEX_TEST_MODE === "invalid" ? "invalid json" : JSON.stringify({reply: "ok"}));',
+    '  if(process.env.CODEX_TEST_MODE!=="missing")fs.writeFileSync(reply, process.env.CODEX_TEST_MODE === "invalid" ? "invalid json" : JSON.stringify({reply: "ok"}));',
     '  if (process.env.CODEX_TEST_MODE === "tool") console.log(JSON.stringify({type:"item.completed", item:{type:"command_execution"}}));',
     '  if (process.env.CODEX_TEST_MODE === "diagnostic") console.log(JSON.stringify({type:"item.completed", item:{type:"error", message:"diagnostic"}}));',
     '  console.log(JSON.stringify({type:"turn.completed", usage:{input_tokens:10, output_tokens:5}}));',
@@ -74,6 +74,12 @@ test.each(['invalid', 'tool'])('retains completed usage when %s output is reject
   process.env.CODEX_TEST_MODE = mode;
   await expect(new CodexClient({ command }).generate('prompt', {})).rejects
     .toMatchObject({ usage: { inputTokens: 10, outputTokens: 5 } });
+});
+
+test('a missing response file is a configuration failure that retains observed usage', async () => {
+  process.env.CODEX_TEST_MODE = 'missing';
+  await expect(new CodexClient({ command }).generate('prompt', {})).rejects
+    .toMatchObject({ kind: 'provider', usage: { inputTokens: 10, outputTokens: 5 } });
 });
 
 test.each([

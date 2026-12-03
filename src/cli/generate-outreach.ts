@@ -20,6 +20,7 @@ import { openReviewDatabase } from '../review-queue/database';
 import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enrichedProfile';
 import {
   AgentExecutionHarness, NO_SIGNALS_SENTINEL, QueueItemUnavailableError, RunOwnershipLostError,
+  ProviderRequestError,
 } from '../agent/AgentExecutionHarness';
 import type { RunContext } from '../agent/AgentExecutionHarness';
 import { formatUsageReport } from '../agent/usage';
@@ -269,8 +270,7 @@ async function main(): Promise<void> {
       const record = await harness.resumeIfIncomplete(row.id) ?? await harness.run(row.id, context);
       if (!record.completedAt) throw new QueueItemUnavailableError(row.id);
       if (record.status === 'failed') {
-        const message = record.errorMessage ?? 'Generation failed during resume.';
-        throw PROVIDER === 'codex' ? new CodexError(message) : new Error(message);
+        throw new Error(record.errorMessage ?? 'Generation failed during resume.');
       }
 
       const isNoSignals =
@@ -328,7 +328,7 @@ async function main(): Promise<void> {
       }
       console.log(`FAILED: ${err instanceof Error ? err.message : String(err)}`);
       failed++;
-      if (err instanceof CodexError) break;
+      if (err instanceof ProviderRequestError || (err instanceof CodexError && err.kind === 'provider')) break;
     }
   }
 

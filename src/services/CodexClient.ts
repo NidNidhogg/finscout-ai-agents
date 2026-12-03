@@ -5,7 +5,10 @@ import path from 'node:path';
 import { z } from 'zod';
 
 export class CodexError extends Error {
-  constructor(message: string, readonly usage?: { inputTokens: number; outputTokens: number }) {
+  constructor(
+    message: string, readonly usage?: { inputTokens: number; outputTokens: number },
+    readonly kind: 'provider' | 'response' = 'provider',
+  ) {
     super(message);
     this.name = 'CodexError';
   }
@@ -97,7 +100,9 @@ export class CodexClient {
 
   async generate(prompt: string, schema: Record<string, unknown>): Promise<CodexResult> {
     await this.checkReady();
-    const directory = await mkdtemp(path.join(os.tmpdir(), 'finscout-codex-'));
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'finscout-codex-')).catch(() => {
+      throw new CodexError('Codex could not create its workspace. Check the filesystem configuration.');
+    });
     let observedUsage: { inputTokens: number; outputTokens: number } | undefined;
     try {
       const schemaPath = path.join(directory, 'schema.json');
@@ -141,17 +146,23 @@ export class CodexClient {
           }
         }
       }
-      if (!completed) throw new CodexError('Codex did not complete the requested turn.');
+      if (!completed) throw new CodexError('Codex did not complete the requested turn.', undefined, 'response');
       return {
         value: JSON.parse(await readFile(replyPath, 'utf8')),
         inputTokens,
         outputTokens,
       };
     } catch (error) {
-      if (error instanceof CodexError) throw new CodexError(error.message, error.usage ?? observedUsage);
-      throw new CodexError('Codex returned an invalid structured response.', observedUsage);
+      if (error instanceof CodexError) throw new CodexError(error.message, error.usage ?? observedUsage, error.kind);
+      const invalidResponse = error instanceof SyntaxError || error instanceof z.ZodError;
+      throw new CodexError(invalidResponse
+        ? 'Codex returned an invalid structured response.'
+        : 'Codex could not prepare or read its response. Check the CLI and filesystem configuration.',
+      observedUsage, invalidResponse ? 'response' : 'provider');
     } finally {
-      await rm(directory, { recursive: true, force: true });
+      await rm(directory, { recursive: true, force: true }).catch(() => {
+        throw new CodexError('Codex workspace cleanup failed. Check the filesystem configuration.', observedUsage);
+      });
     }
   }
 }

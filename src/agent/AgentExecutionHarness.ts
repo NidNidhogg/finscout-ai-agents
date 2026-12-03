@@ -38,6 +38,14 @@ export class RunOwnershipLostError extends Error {
   }
 }
 
+/** A request cannot proceed with the current provider or configuration. */
+export class ProviderRequestError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ProviderRequestError';
+  }
+}
+
 interface RunClaim {
   queueItemId: string;
   runId: string;
@@ -512,7 +520,7 @@ export class AgentExecutionHarness {
         return { record: this.loadRecord(run.id) };
       }
       if (run.provider !== this.provider || run.model !== this.model) {
-        throw new Error('Resume the run with its original provider and model.');
+        throw new ProviderRequestError('Resume the run with its original provider and model.');
       }
       const claim: RunClaim = { queueItemId, runId: run.id, token: randomUUID() };
       this.db.prepare(`
@@ -537,7 +545,7 @@ export class AgentExecutionHarness {
       return this.finishRun(claim, draft);
     } catch (error) {
       if (!this.failRun(claim, error)) throw new RunOwnershipLostError(queueItemId);
-      return this.loadRecord(claim.runId);
+      throw error;
     }
   }
 
@@ -660,7 +668,9 @@ export class AgentExecutionHarness {
         model: this.model,
         contents: history,
         config: { systemInstruction: SYSTEM_INSTRUCTION, tools: [HARNESS_TOOLS] },
-      }), ITERATION_TIMEOUT_MS);
+      }), ITERATION_TIMEOUT_MS).catch((error: unknown) => {
+        throw new ProviderRequestError(error instanceof Error ? error.message : String(error), { cause: error });
+      });
       this.recordResponse(claim, history, usage, response);
       return response;
     }

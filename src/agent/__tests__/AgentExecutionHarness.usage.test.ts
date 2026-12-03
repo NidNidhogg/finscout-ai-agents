@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { GoogleGenAI } from '@google/genai';
-import { AgentExecutionHarness, RunOwnershipLostError } from '../AgentExecutionHarness';
+import { AgentExecutionHarness, ProviderRequestError, RunOwnershipLostError } from '../AgentExecutionHarness';
 import { makeProfile } from '../../review-queue/__fixtures__/factories';
 import { openReviewDatabase } from '../../review-queue/database';
 import { formatUsageReport, restoreUsage } from '../usage';
@@ -172,6 +172,15 @@ test('a provider failure before any response leaves unknown metrics instead of i
   await expect(harness().run(id, context)).rejects.toThrow('authentication failure');
   expect(usage()).toMatchObject({ responses: 0, inputTokens: null, outputTokens: null, costUsd: null });
   expect(formatUsageReport(db)).toContain('unknown input + unknown output');
+});
+
+test('a resumed Gemini request failure retains its batch-level type and the previous usage', async () => {
+  generate.mockResolvedValueOnce(tool()).mockRejectedValueOnce(new Error('fixture quota'));
+  await expect(harness().run(id, context)).rejects.toBeInstanceOf(ProviderRequestError);
+  const failure = new Error('fixture authentication failure');
+  generate.mockRejectedValueOnce(failure);
+  await expect(harness().resumeIfIncomplete(id)).rejects.toMatchObject({ name: 'ProviderRequestError', cause: failure });
+  expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 20, responses: 1 });
 });
 
 test.each(['success', 'failure'])('late %s cannot add usage after another worker takes over', async (outcome) => {
