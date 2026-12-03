@@ -20,7 +20,7 @@ import { EnrichedProfileSchema, ReviewAnnotationSchema } from '../schema/enriche
 import type { EnrichedProfile, ReviewAnnotation } from '../schema/enrichedProfile';
 import { scoreProfile } from '../sales-factory/scoreProfile';
 import type { IcpTier } from '../sales-factory/scoreProfile';
-import { getAIProvider } from '../config/ai-provider';
+import { assertTaskBillingAllowed, getAIModel, getAIProvider } from '../config/ai-provider';
 import { CodexClient, CodexError } from '../services/CodexClient';
 import { buildFounderMarkdown, extractFounders } from '../enrichment/founders';
 
@@ -131,6 +131,7 @@ function mergeEnrichment(
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
+  assertTaskBillingAllowed('founders', PROVIDER);
   const firecrawlApiKey = process.env['FIRECRAWL_API_KEY'];
   if (PROVIDER === 'gemini' && !firecrawlApiKey) {
     console.error('[enrich-pending] ERROR: FIRECRAWL_API_KEY is required.');
@@ -139,7 +140,10 @@ async function main(): Promise<void> {
   // Optional — founder extraction is skipped gracefully when absent.
   const geminiApiKey = process.env['GEMINI_API_KEY'];
 
-  if (PROVIDER === 'codex') await new CodexClient().checkReady();
+  if (PROVIDER === 'codex') {
+    const model = getAIModel(PROVIDER, 'founders');
+    await new CodexClient({ model: model === 'codex-default' ? undefined : model }).checkReady();
+  }
 
   const db = openReviewDatabase(DB_PATH);
   const rows = db

@@ -98,7 +98,11 @@ their own service credentials.
 | `AI_PROVIDER` | `gemini` by default, or `codex` for ChatGPT authentication |
 | `FOUNDERS_PROVIDER` | Overrides the provider for founder extraction |
 | `OUTREACH_PROVIDER` | Overrides the provider for research and draft generation |
+| `FOUNDERS_MODEL` | Overrides the model for founder extraction only |
+| `OUTREACH_MODEL` | Overrides the model for research and draft generation only |
 | `CODEX_MODEL` | Optional model ID. When omitted, the CLI selects its default and runs are labelled `codex-default`. |
+| `GEMINI_MODEL` | Shared Gemini model; defaults to `gemini-2.5-flash` |
+| `AI_BILLING_MODE` | `provider_default` preserves the configured provider's billing behavior; `subscription_only` blocks work unless included-allowance-only billing can be confirmed |
 | `FINSCOUT_CODEX_HOME` | Optional writable Codex state directory containing an existing ChatGPT login |
 | `CODEX_BIN` | Optional path to the Codex executable |
 
@@ -109,9 +113,31 @@ preserve queued work for retry. Subscription runs record token usage and billing
 source, with monetary cost marked as unknown through `cost_usd_known = 0`.
 API keys and additional providers are selected explicitly.
 
+Model precedence is `FOUNDERS_MODEL` or `OUTREACH_MODEL`, then the selected
+provider's `CODEX_MODEL` or `GEMINI_MODEL`, then the defaults above. Blank model
+settings are treated as unset. An omitted Codex model is reported as CLI default;
+its actual identity is unknown without a model response.
+
+Use `npm run providers:doctor -- --task founders` or `--task outreach` to check one
+stage without requiring credentials for the other. Without arguments, doctor
+checks both, including when one fails. It never requests model output. Gemini
+diagnostics check SDK availability and key presence, not API access. Codex
+diagnostics run only `login status` with ChatGPT authentication enforced. Quota,
+model access, and credit/overage settings remain unknown; no secret values are
+printed.
+
+`AI_BILLING_MODE=subscription_only` currently blocks both Gemini API use and Codex
+model work before opening the queue. The Codex adapter cannot verify a prohibition
+on additional credits or overages from login status, so it leaves that policy
+unconfirmed and refuses to proceed. It does not accept a guessed-safe setting or
+fall back to an API. ChatGPT login alone is insufficient: available credits may
+be consumed after included usage is exhausted. See [OpenAI's credits guide](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans).
+The compatibility default, `provider_default`, does not promise allowance-only
+billing or alter account spending controls.
+
 | Variable | Stage | Notes |
 |---|---|---|
-| `GEMINI_API_KEY` | Stage 3 | Gemini 2.0 Flash — outreach draft generation |
+| `GEMINI_API_KEY` | Selected Gemini stages | Founder extraction and outreach; never required for a Codex-only stage |
 | `FIRECRAWL_API_KEY` | Stage 2 | Firecrawl REST — async multi-page crawl |
 | `X_BEARER_TOKEN` | X path only | X API v2 Bearer Token — `run-enrichment.ts` only |
 

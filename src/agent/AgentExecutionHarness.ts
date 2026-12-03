@@ -11,11 +11,11 @@ import type { EnrichedProfile } from '../schema/enrichedProfile';
 import { addResponseUsage, emptyUsage, restoreUsage } from './usage';
 import type { UsageCheckpoint } from './usage';
 import type { AIProvider } from '../config/ai-provider';
+import { assertTaskBillingAllowed, getAIModel, getAIProvider } from '../config/ai-provider';
 import { CodexClient, CodexError } from '../services/CodexClient';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-const DEFAULT_MODEL = 'gemini-2.5-flash';
 const DEFAULT_MAX_ITERATIONS = 8;
 const DEFAULT_MAX_TOOL_REPEATS = 2;
 const NAME_ONLY_BACKSTOP = 5;
@@ -348,8 +348,9 @@ export class AgentExecutionHarness {
 
   constructor(config: AgentHarnessConfig) {
     this.db = config.db;
-    this.provider = config.provider ?? 'gemini';
-    this.model = config.model ?? (this.provider === 'codex' ? 'codex-default' : DEFAULT_MODEL);
+    this.provider = config.provider ?? getAIProvider('outreach');
+    assertTaskBillingAllowed('outreach', this.provider);
+    this.model = config.model ?? getAIModel(this.provider, 'outreach');
     if (this.provider === 'codex') {
       this.codex = new CodexClient({
         model: this.model === 'codex-default' ? undefined : this.model,
@@ -477,6 +478,7 @@ export class AgentExecutionHarness {
   }
 
   async run(queueItemId: string, context: RunContext): Promise<AgentRunRecord> {
+    assertTaskBillingAllowed('outreach', this.provider);
     const { claim, row } = this.claimRun(queueItemId);
     try {
       const profile = EnrichedProfileSchema.parse(JSON.parse(row.profile_json));
@@ -503,6 +505,7 @@ export class AgentExecutionHarness {
   }
 
   async resumeIfIncomplete(queueItemId: string): Promise<AgentRunRecord | null> {
+    assertTaskBillingAllowed('outreach', this.provider);
     const selected = this.db.transaction(() => {
       const queue = this.db.prepare<[string], QueueLeaseRow>(
         'SELECT status, agent_run_id, agent_run_token, agent_heartbeat_at FROM queue_items WHERE id = ?',

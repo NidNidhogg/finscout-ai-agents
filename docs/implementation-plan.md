@@ -94,6 +94,17 @@ Migration preserves previous aggregates, history, draft text, and ownership fiel
 
 ## 5. Extend provider selection to all tasks
 
+The first stage 5 increment on `feat/task-provider-diagnostics` adds task-scoped
+diagnostics for the existing founder and outreach providers. `providers:doctor
+--task founders|outreach` checks only that stage; omitting the option checks both.
+`FOUNDERS_MODEL` and `OUTREACH_MODEL` override the selected provider's shared model
+and reach both Codex and Gemini calls. Diagnostics make no model request and leave
+quota, model access, and account spending controls unknown. The compatibility
+billing mode remains `provider_default`. Opting into `subscription_only` refuses
+Gemini API work and also refuses Codex work while allowance-only billing cannot
+be verified, before processing the queue. This increment does not inspect or
+change account settings or CI integrations.
+
 Extend the Codex and Gemini interface from stage 2 to support independent selection for founder extraction, lead research and drafting, and CI coding assistance. For each task, record the provider, model, authentication method, and permitted billing source. Require AI credentials only for the selected stages. X and Firecrawl use their own credentials. [Founder extraction](../src/cli/enrich-pending.ts) · [CI orchestrator](../scripts/orchestrate.sh)
 
 - Validate structured extraction results against the existing profile schema. For lead research, let the model request FinScout's website reader and X search, then return the results to the model. Limit shell and working-tree access to coding tasks.

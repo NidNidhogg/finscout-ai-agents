@@ -25,7 +25,7 @@ import {
 import type { RunContext } from '../agent/AgentExecutionHarness';
 import { formatUsageReport } from '../agent/usage';
 import { lintDraft } from '../services/draft-linter';
-import { getAIModel, getAIProvider } from '../config/ai-provider';
+import { assertTaskBillingAllowed, getAIModel, getAIProvider } from '../config/ai-provider';
 import { CodexClient, CodexError } from '../services/CodexClient';
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -33,7 +33,7 @@ import { CodexClient, CodexError } from '../services/CodexClient';
 const DB_PATH = process.env['REVIEW_DB_PATH'] ?? 'data/review-queue.db';
 const EXPORTS_DIR = 'data/exports';
 const PROVIDER = getAIProvider('outreach');
-const MODEL = getAIModel(PROVIDER);
+const MODEL = getAIModel(PROVIDER, 'outreach');
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -184,6 +184,7 @@ function renderMarkdown(drafts: EmailDraft[], generatedAt: string): string {
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
+  assertTaskBillingAllowed('outreach', PROVIDER);
   const geminiApiKey = process.env['GEMINI_API_KEY'];
   if (PROVIDER === 'gemini' && !geminiApiKey) {
     console.error('[generate-outreach] ERROR: GEMINI_API_KEY is required.');
@@ -202,7 +203,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  if (PROVIDER === 'codex') await new CodexClient().checkReady();
+  if (PROVIDER === 'codex') await new CodexClient({ model: MODEL === 'codex-default' ? undefined : MODEL }).checkReady();
 
   const db = openReviewDatabase(DB_PATH);
 
