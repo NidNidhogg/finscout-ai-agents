@@ -2,7 +2,7 @@
 
 Autonomous four-stage sales pipeline for iDECP's Web3/DeFi outbound. Ingests live funding signals from X and on-chain protocol data, enriches company profiles via deep website crawl, generates precision cold outreach under the Baron Sever persona, and presents drafts for human approval via an interactive HITL CLI.
 
-**v1.1 · Module A + Module C (Operational) · 513 tests · 0 errors**
+**v1.1 · Module A + Module C (Operational) · 527 tests · 0 errors**
 
 ---
 
@@ -27,6 +27,10 @@ npx ts-node src/cli/export-all-leads.ts   # Stage 4  — Excel export (auto): sn
 Run `npm run review` in a separate interactive terminal to step through drafted outreach for HITL approval.
 
 Every writable queue command initializes the SQLite schema and applies versioned migrations, including when the database's parent directory does not exist. Existing drafts and usage records are preserved. Explicitly read-only reporting commands leave the database untouched.
+
+Outreach generation claims each reviewed queue item and creates its agent run in one transaction. Each claim has a unique owner token. Checkpoint, usage, completion, and failure writes require that token. Recovery releases claims after 15 minutes without activity. Explicit checkpoint resumption rotates the token, including when it reuses the same run ID. Concurrent CLI workers skip leads already claimed elsewhere and write separate Markdown export files.
+
+Schema version 2 adds generation ownership fields and links existing rows to their agent runs. Stop older generation workers before upgrading, because earlier versions do not check owner tokens.
 
 Canonical URL checks and aggregator downloads accept only public HTTP(S) destinations. Every redirect is checked, DNS addresses are pinned for the connection, and TLS hostname verification remains enabled, including through environment-configured proxies. Downloads are limited to 2 MiB and ten redirects.
 

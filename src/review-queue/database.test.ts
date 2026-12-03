@@ -39,7 +39,7 @@ function legacyDatabase(): string {
 test('creates the full schema and nested parent path for a fresh queue', () => {
   const db = openReviewDatabase(path.join(directory, 'new', 'nested', 'queue.db'));
   try {
-    expect(db.pragma('user_version', { simple: true })).toBe(1);
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
     expect(db.prepare('SELECT draft_score, draft_violations_json FROM queue_items').all()).toEqual([]);
     expect(db.prepare('SELECT provider, billing_source, cost_usd_known FROM agent_runs').all()).toEqual([]);
   } finally { db.close(); }
@@ -52,6 +52,8 @@ test('upgrades a previous schema, preserves draft text, and is idempotent', () =
     try {
       expect(db.prepare('SELECT status, draft_score FROM queue_items WHERE id = ?').get(id))
         .toEqual({ status: 'drafted', draft_score: null });
+      expect(db.prepare('SELECT agent_run_id,agent_run_token FROM queue_items WHERE id = ?').get(id))
+        .toEqual({ agent_run_id: 'legacy-run', agent_run_token: null });
       expect(db.prepare('SELECT draft_subject, draft_body, provider, billing_source, cost_usd_known, input_tokens FROM agent_runs').get())
         .toEqual({
           draft_subject: 'Original draft subject', draft_body: 'Original draft body',
@@ -61,6 +63,27 @@ test('upgrades a previous schema, preserves draft text, and is idempotent', () =
   }
   const readonly = openReviewDatabase(filename, { readonly: true });
   try { expect(readonly.readonly).toBe(true); } finally { readonly.close(); }
+});
+
+test('migrates schema 1 with an unfinished run and retains its checkpoint', () => {
+  legacyDatabase();
+  const old = new Database(filename);
+  const started = new Date().toISOString();
+  old.pragma('user_version = 1');
+  old.prepare("UPDATE queue_items SET status = 'agent-running'").run();
+  old.prepare("UPDATE agent_runs SET status = 'running', started_at = ?, history_json = ?")
+    .run(started, '[{"role":"user","parts":[{"text":"checkpoint"}]}]');
+  old.close();
+  const migrated = openReviewDatabase(filename);
+  try {
+    const lease = migrated.prepare('SELECT agent_run_id, agent_run_token, agent_heartbeat_at FROM queue_items').get() as {
+      agent_run_id: string; agent_run_token: string; agent_heartbeat_at: string;
+    };
+    expect(lease.agent_run_id).toBe('legacy-run');
+    expect(lease.agent_run_token).toBeTruthy();
+    expect(lease.agent_heartbeat_at).toBe(started);
+    expect(migrated.prepare('SELECT history_json FROM agent_runs').pluck().get()).toContain('checkpoint');
+  } finally { migrated.close(); }
 });
 
 test('serializes concurrent upgrades without losing rows', async () => {
@@ -86,7 +109,7 @@ test('serializes concurrent upgrades without losing rows', async () => {
   try {
     expect(db.prepare('SELECT count(*) FROM queue_items').pluck().get()).toBe(4);
     expect(db.prepare('SELECT status FROM queue_items WHERE id = ?').pluck().get(id)).toBe('drafted');
-    expect(db.pragma('user_version', { simple: true })).toBe(1);
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
   } finally { db.close(); }
 }, 30_000);
 
@@ -105,10 +128,10 @@ test('normal draft-review CLI opens and skips an unchanged legacy draft', () => 
 
 test('rejects unknown future schema versions without rewriting them', () => {
   const db = new Database(filename);
-  db.pragma('user_version = 2');
+  db.pragma('user_version = 3');
   db.close();
   expect(() => openReviewDatabase(filename)).toThrow('newer FinScout');
   const unchanged = new Database(filename, { readonly: true });
-  try { expect(unchanged.pragma('user_version', { simple: true })).toBe(2); }
+  try { expect(unchanged.pragma('user_version', { simple: true })).toBe(3); }
   finally { unchanged.close(); }
 });

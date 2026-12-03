@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export function initializeReviewDatabase(db: Database.Database): void {
   if (db.readonly) return;
@@ -66,6 +66,26 @@ export function initializeReviewDatabase(db: Database.Database): void {
     };
     for (const [col, ddl] of Object.entries(colMigrations)) {
       if (!cols.includes(col)) db.exec(ddl);
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS agent_runs_queue_item_started_at ON agent_runs(queue_item_id, started_at DESC)');
+    for (const column of ['agent_run_id', 'agent_run_token', 'agent_heartbeat_at']) {
+      if (!queueColumns.has(column)) db.exec('ALTER TABLE queue_items ADD COLUMN ' + column + ' TEXT');
+    }
+    if (Number(version) < 2) {
+      db.exec(`
+        UPDATE queue_items
+           SET agent_run_id = (
+             SELECT id FROM agent_runs WHERE queue_item_id = queue_items.id
+              ORDER BY started_at DESC, rowid DESC LIMIT 1
+           );
+        UPDATE queue_items
+           SET agent_run_token = lower(hex(randomblob(16))),
+               agent_heartbeat_at = (SELECT started_at FROM agent_runs WHERE id = agent_run_id)
+         WHERE status = 'agent-running' AND EXISTS (
+           SELECT 1 FROM agent_runs WHERE id = agent_run_id
+             AND status IN ('running', 'budget_exhausted') AND completed_at IS NULL
+         );
+      `);
     }
     db.pragma('user_version = ' + SCHEMA_VERSION);
   }).immediate();

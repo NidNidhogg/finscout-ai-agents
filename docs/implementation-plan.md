@@ -63,7 +63,9 @@ Investor ingestion preserves the source author and uses explicit company mention
 
 ## 4. Protect queue state, drafts, and usage records
 
-This stage depends on the shared migrations. Establish which run owns each queue item before changing how results and usage are saved. [Agent loop](../src/agent/AgentExecutionHarness.ts) · [Draft generation](../src/cli/generate-outreach.ts) · [Draft review](../src/cli/review-outreach.ts)
+Concurrent generation ownership and recovery are implemented on `feat/queue-ownership`. Schema version 2 atomically assigns a reviewed item to a run and a unique owner token. Checkpoints, usage writes, completion, failure cleanup, and CLI lint metadata are fenced by the current owner. Recovery uses recent activity, and explicit resumption rotates the token. Stop earlier worker versions before upgrading.
+
+Regression checks cover two database connections, late successes and failures, concurrent resumption of the same run, transactional setup failure, and version 1 migration. A normal-entry-point test starts two CLI processes, makes both select the same reviewed row, and verifies one model call plus separate exports at the same timestamp. The model executable is a fixture. The remaining draft-edit linting and usage reporting tasks below are still planned. [Agent loop](../src/agent/AgentExecutionHarness.ts) · [Draft generation](../src/cli/generate-outreach.ts) · [Draft review](../src/cli/review-outreach.ts)
 
 | Task | Change | Acceptance criteria |
 |---|---|---|
