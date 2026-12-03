@@ -97,7 +97,7 @@ export class ResearcherEngine {
         status: response.data.report.status,
         block_height: response.data.report.block_height
       };
-    } catch (error) {
+    } catch {
       console.warn('[Researcher] Portal API unreachable. Using fallback proof metrics.');
       return {
         status: 'OFFLINE_VERIFIED',

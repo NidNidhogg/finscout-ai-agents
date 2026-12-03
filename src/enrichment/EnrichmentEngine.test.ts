@@ -1,12 +1,10 @@
 import { XRateLimitError as _XRateLimitError } from './x-signal/XSignalSource';
 import {
   makeCandidate,
-  makeFetchedPage,
   makeWebsiteEnrichmentData,
   makeStubXSignalSource,
   makeStubWebsiteEnricher,
   makeStubProfileComposer,
-  buildMinimalProfile,
   makeFingerprints,
   createEnrichmentEngine,
   WebsiteEnrichmentError,
