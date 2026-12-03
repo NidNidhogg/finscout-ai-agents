@@ -294,16 +294,21 @@ Gemini. New website and X research require the corresponding service credentials
 
 > **Not part of `npm run scout`.** Run separately in an interactive terminal after the scout pipeline completes.
 
-Presents every `drafted` item sorted Tier A → B → C, then by `enqueued_at` DESC (freshest leads first within each tier). For each item an interactive menu offers four actions:
+Presents every `drafted` item sorted Tier A → B → C, then by `enqueued_at` DESC (freshest leads first within each tier). For each item an interactive menu offers these actions:
 
 | Action | Result |
 |--------|--------|
-| ✅ Approve & Send | `MockMailSender.send()` → status `sent` |
-| ✏️ Edit Draft | Opens VS Code (`code --wait`), falls back to `nano`; persists edits to `agent_runs` |
+| ✅ Approve & Send | Requires a saved draft with a non-whitespace subject and body; `MockMailSender.send()` → status `sent` |
+| ✏️ Edit Draft | Opens VS Code (`code --wait`), falls back to `nano`; persists edits to the displayed `agent_runs` record. Available when a draft record exists. |
+| 🔄 Request Regeneration | Available for incomplete or missing drafts; returns the item to `reviewed` and clears its old lint results |
 | 🗑️ Reject / Discard | status `discarded` |
 | ⏭️ Skip for Now | advances to next item, no status change |
 
-Ctrl+C exits gracefully with a sent/discarded/skipped summary.
+Missing text is shown as a display hint and never inserted into the email. Approval stays disabled until both fields contain text. Editing can repair a legacy draft with missing fields. If no draft record exists, request regeneration and run `npx ts-node src/cli/generate-outreach.ts`; existing run history, annotations, and usage records are retained.
+
+If another session changes the draft while its review menu is open, regeneration is skipped. Reopen review to see the current version.
+
+Ctrl+C exits gracefully with a sent/discarded/skipped/regeneration summary.
 
 ```bash
 npm run review

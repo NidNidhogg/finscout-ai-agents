@@ -3,7 +3,8 @@
  *
  * Presents every 'drafted' item sorted Tier A → B → C. For each:
  *   ✅  Approve & Send    → MockMailSender.send() → status 'sent'
- *   ✏️   Edit Draft        → spawn $EDITOR via spawnSync → re-render
+ *   ✏️   Edit Draft        → code --wait or nano → re-render
+ *   🔄  Regenerate        → incomplete draft returns to 'reviewed'
  *   🗑️   Reject / Discard  → status 'discarded'
  *   ⏭️   Skip for Now      → move to next item
  *
@@ -23,7 +24,7 @@ import { prompt } from 'enquirer';
 import { EnrichedProfileSchema } from '../schema/enrichedProfile';
 import type { ReviewAnnotation } from '../schema/enrichedProfile';
 import { MockMailSender } from '../services/mail-sender';
-import type { EmailDraft } from '../services/mail-sender';
+import type { EmailDraft, IMailSender } from '../services/mail-sender';
 
 // ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -55,6 +56,7 @@ function tierBadge(tier: string | null): string {
 
 interface DraftedRow {
   id:              string;
+  draft_run_id:    string | null;
   profile_json:    string;
   annotation_json: string | null;
   draft_subject:   string | null;
@@ -63,8 +65,13 @@ interface DraftedRow {
   draft_violations_json: string | null;
 }
 
+type CurrentDraftRow = Pick<DraftedRow, 'draft_run_id' | 'draft_subject' | 'draft_body'> & {
+  status: string;
+};
+
 interface DraftedItem {
   id:           string;
+  draftRunId:   string | null;
   profile:      ReturnType<typeof EnrichedProfileSchema.parse>;
   tier:         string | null;
   tierReason:   string | null;
@@ -78,9 +85,52 @@ interface DraftedItem {
 
 const RULE  = '═'.repeat(66);
 const HRULE = '─'.repeat(66);
+const LEGACY_SUBJECT_HINT = '(no draft — re-run generate-outreach)';
+const LEGACY_BODY_HINT = '(no draft body — re-run generate-outreach to produce outreach copy for this lead)';
+
+function approvalBlockReason(item: DraftedItem): string | undefined {
+  if (!item.draftRunId) return 'No saved draft. Request regeneration first.';
+  if (!draftText(item.draftSubject, LEGACY_SUBJECT_HINT).trim() ||
+      !draftText(item.draftBody, LEGACY_BODY_HINT).trim()) {
+    return 'Draft incomplete. Add a subject and body before approving, or request regeneration.';
+  }
+  return undefined;
+}
+
+function draftText(value: string | null, legacyHint: string): string {
+  return value?.trim() === legacyHint ? '' : value ?? '';
+}
+
+function requestRegenerationIfUnchanged(db: Database.Database, item: DraftedItem): boolean {
+  if (!approvalBlockReason(item)) return false;
+  // Hold the write reservation while checking the displayed version and changing state.
+  return db.transaction(() => {
+    const current = db.prepare<[string], CurrentDraftRow>(`
+      SELECT qi.status, ar.id AS draft_run_id, ar.draft_subject, ar.draft_body
+        FROM queue_items qi
+        LEFT JOIN agent_runs ar ON ar.id = (
+          SELECT id FROM agent_runs WHERE queue_item_id = qi.id
+           ORDER BY started_at DESC, rowid DESC LIMIT 1
+        )
+       WHERE qi.id = ?
+    `).get(item.id);
+    if (!current || current.status !== 'drafted' || current.draft_run_id !== item.draftRunId ||
+        draftText(current.draft_subject, LEGACY_SUBJECT_HINT) !== item.draftSubject ||
+        draftText(current.draft_body, LEGACY_BODY_HINT) !== item.draftBody) {
+      return false;
+    }
+    return db.prepare(`
+      UPDATE queue_items
+         SET status = 'reviewed', draft_score = NULL, draft_violations_json = NULL
+       WHERE id = ? AND status = 'drafted'
+    `).run(item.id).changes === 1;
+  }).immediate();
+}
 
 function displayItem(item: DraftedItem, index: number, total: number): void {
-  const { profile, tier, tierReason, draftSubject, draftBody } = item;
+  const { profile, tier, tierReason } = item;
+  const draftSubject = draftText(item.draftSubject, LEGACY_SUBJECT_HINT);
+  const draftBody = draftText(item.draftBody, LEGACY_BODY_HINT);
   const co = profile.company;
 
   // Derive a display anchor: verified handle if available, else bare domain.
@@ -129,9 +179,11 @@ function displayItem(item: DraftedItem, index: number, total: number): void {
       item.lintViolations.map((v) => `${A.dim}${v.rule}${A.reset}`).join(' · '),
     );
   }
-  console.log(`  ✉️   ${A.bold}SUBJECT:${A.reset} ${A.cyan}${draftSubject}${A.reset}`);
+  const blocked = approvalBlockReason(item);
+  if (blocked) console.log(`  ⚠️   ${A.yellow}${blocked}${A.reset}`);
+  console.log(`  ✉️   ${A.bold}SUBJECT:${A.reset} ${A.cyan}${draftSubject.trim() ? draftSubject : '(missing subject)'}${A.reset}`);
   console.log(HRULE);
-  draftBody.split('\n').forEach((line) => {
+  (draftBody.trim() ? draftBody : '(missing body)').split('\n').forEach((line) => {
     console.log(`  ${line}`);
   });
   console.log(`${A.bold}${RULE}${A.reset}`);
@@ -168,40 +220,36 @@ function runEditor(db: Database.Database, item: DraftedItem): { subject: string;
   const lines = updated.split('\n');
   const subjectIdx = lines.findIndex((l) => l.toLowerCase().startsWith('subject:'));
   const subjectLine = subjectIdx >= 0 ? lines[subjectIdx] : null;
-  const newSubject = subjectLine
-    ? subjectLine.replace(/^subject:\s*/i, '').trim()
-    : item.draftSubject;
-  const newBody = (subjectIdx >= 0 ? lines.slice(subjectIdx + 1) : lines)
-    .join('\n')
-    .replace(/^\n+/, '')
-    .trim();
+  const newSubject = draftText(
+    subjectLine
+      ? subjectLine.replace(/^subject:\s*/i, '').trim()
+      : item.draftSubject,
+    LEGACY_SUBJECT_HINT,
+  );
+  const newBody = draftText(
+    (subjectIdx >= 0 ? lines.slice(subjectIdx + 1) : lines)
+      .join('\n')
+      .replace(/^\n+/, '')
+      .trim(),
+    LEGACY_BODY_HINT,
+  );
 
-  // Persist to the most recent agent_run for this queue item
-  db.prepare(`
+  // Save exactly the draft displayed to the reviewer.
+  const saved = db.prepare(`
     UPDATE agent_runs
        SET draft_subject = ?, draft_body = ?
-     WHERE id = (
-       SELECT id FROM agent_runs
-        WHERE queue_item_id = ?
-        ORDER BY started_at DESC LIMIT 1
-     )
-  `).run(newSubject, newBody, item.id);
+     WHERE id = ? AND queue_item_id = ?
+  `).run(newSubject, newBody, item.draftRunId, item.id);
+  if (saved.changes !== 1) throw new Error('The saved draft is no longer available. Reopen review.');
 
   return { subject: newSubject, body: newBody };
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────────
 
-async function main(): Promise<void> {
-  let db: Database.Database;
-  try {
-    db = openReviewDatabase(DB_PATH);
-  } catch {
-    console.error(`[review-outreach] Cannot open "${DB_PATH}". Run a fetch/inject script first.`);
-    process.exit(1);
-  }
-
-  const sender = new MockMailSender();
+export async function reviewOutreach(
+  db: Database.Database, sender: IMailSender = new MockMailSender(),
+): Promise<void> {
 
   // Fetch all drafted items, joining their latest agent_run for the draft text.
   // Sort: Tier A → B → C → untiered, then freshest first within each tier.
@@ -209,6 +257,7 @@ async function main(): Promise<void> {
   const rows = db
     .prepare<[], DraftedRow>(`
       SELECT qi.id,
+             ar.id AS draft_run_id,
              qi.profile_json,
              qi.annotation_json,
              ar.draft_subject,
@@ -220,7 +269,7 @@ async function main(): Promise<void> {
                ON ar.id = (
                     SELECT id FROM agent_runs
                      WHERE queue_item_id = qi.id
-                     ORDER BY started_at DESC LIMIT 1
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1
                   )
        WHERE qi.status = 'drafted'
        ORDER BY
@@ -255,11 +304,12 @@ async function main(): Promise<void> {
       }
       return {
         id:           row.id,
+        draftRunId:   row.draft_run_id,
         profile,
         tier,
         tierReason,
-        draftSubject: row.draft_subject ?? '(no draft — re-run generate-outreach)',
-        draftBody:    row.draft_body    ?? '(no draft body — re-run generate-outreach to produce outreach copy for this lead)',
+        draftSubject: draftText(row.draft_subject, LEGACY_SUBJECT_HINT),
+        draftBody:    draftText(row.draft_body, LEGACY_BODY_HINT),
         lintScore:    row.draft_score,
         lintViolations: row.draft_violations_json
           ? (JSON.parse(row.draft_violations_json) as { rule: string; severity: string; detail: string }[])
@@ -288,6 +338,7 @@ async function main(): Promise<void> {
   let sent = 0;
   let discarded = 0;
   let skipped = 0;
+  let regenerated = 0;
 
   for (let i = 0; i < items.length; i++) {
     let item = items[i]!;
@@ -296,6 +347,7 @@ async function main(): Promise<void> {
     while (true) {
       console.clear();
       displayItem(item, i, items.length);
+      const approvalBlock = approvalBlockReason(item);
 
       let action: string;
       try {
@@ -304,8 +356,9 @@ async function main(): Promise<void> {
           name: 'action',
           message: 'Action:',
           choices: [
-            { name: 'send',    message: '✅  Approve & Send' },
-            { name: 'edit',    message: '✏️   Edit Draft' },
+            { name: 'send',    message: '✅  Approve & Send', disabled: approvalBlock ?? false },
+            { name: 'edit',    message: '✏️   Edit Draft', disabled: !item.draftRunId },
+            ...(approvalBlock ? [{ name: 'regenerate', message: '🔄 Request Regeneration' }] : []),
             { name: 'discard', message: '🗑️   Reject / Discard' },
             { name: 'skip',    message: '⏭️   Skip for Now' },
           ],
@@ -314,11 +367,15 @@ async function main(): Promise<void> {
       } catch {
         // Ctrl+C / Escape — exit gracefully
         console.log('\n[review-outreach] Session interrupted.');
-        console.log(`[review-outreach] ${sent} sent · ${discarded} discarded · ${skipped} skipped.`);
+        console.log(`[review-outreach] ${sent} sent · ${discarded} discarded · ${skipped} skipped · ${regenerated} queued for regeneration.`);
         return;
       }
 
       if (action === 'send') {
+        if (approvalBlock) {
+          console.log(`[review-outreach] Approval blocked: ${approvalBlock}`);
+          continue;
+        }
         const draft: EmailDraft = {
           profileId:       item.id,
           companyName:     item.profile.company.name,
@@ -346,10 +403,25 @@ async function main(): Promise<void> {
       }
 
       if (action === 'edit') {
+        if (!item.draftRunId) {
+          console.log('[review-outreach] No saved draft to edit. Request regeneration first.');
+          continue;
+        }
         const updated = runEditor(db, item);
         item = { ...item, draftSubject: updated.subject, draftBody: updated.body };
         // `continue` re-enters the while loop → re-renders with updated draft
         continue;
+      }
+
+      if (action === 'regenerate') {
+        if (requestRegenerationIfUnchanged(db, item)) {
+          regenerated++;
+          console.log('[review-outreach] Queued for regeneration. Run generate-outreach.ts to create a new draft.');
+        } else {
+          skipped++;
+          console.log('[review-outreach] Regeneration skipped. Reopen review to see the current draft.');
+        }
+        break;
       }
 
       if (action === 'discard') {
@@ -371,11 +443,22 @@ async function main(): Promise<void> {
     `\n[review-outreach] Session complete: ` +
     `${A.bold}${A.green}${sent} sent${A.reset} · ` +
     `${A.dim}${discarded} discarded${A.reset} · ` +
-    `${skipped} skipped.`,
+    `${skipped} skipped · ${regenerated} queued for regeneration.`,
   );
 }
 
-main().catch((err: unknown) => {
-  console.error('[review-outreach] Fatal:', err);
-  process.exit(1);
-});
+async function main(): Promise<void> {
+  const db = openReviewDatabase(DB_PATH);
+  try {
+    await reviewOutreach(db);
+  } finally {
+    db.close();
+  }
+}
+
+if (require.main === module) {
+  main().catch((err: unknown) => {
+    console.error('[review-outreach] Fatal:', err);
+    process.exit(1);
+  });
+}
