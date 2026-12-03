@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'child_process';
@@ -74,6 +74,102 @@ function editTo(contents: string, ...additionalEdits: string[]): void {
     return { status: 0 } as ReturnType<typeof spawnSync>;
   });
 }
+
+function editorFileAt(index = 0): string {
+  const args = editorMock.mock.calls[index]![1] as string[];
+  return args[args.length - 1]!;
+}
+
+describe('private editor files', () => {
+  test('each edit gets a private file and removes its directory after saving', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    const files: { filename: string; fileMode: number; directoryMode: number }[] = [];
+    editorMock.mockImplementation((...args: unknown[]) => {
+      const editorArgs = args[1] as string[];
+      const filename = editorArgs[editorArgs.length - 1]!;
+      files.push({ filename, fileMode: statSync(filename).mode, directoryMode: statSync(path.dirname(filename)).mode });
+      writeFileSync(filename, 'SUBJECT: ' + CLEAN_SUBJECT + '\n\n' + CLEAN_BODY);
+      return { status: 0 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' }).mockResolvedValueOnce({ action: 'edit' })
+      .mockResolvedValueOnce({ action: 'skip' });
+
+    await reviewOutreach(db, sender);
+
+    expect(new Set(files.map(file => file.filename)).size).toBe(2);
+    for (const file of files) {
+      expect(file.fileMode & 0o077).toBe(0);
+      expect(file.directoryMode & 0o077).toBe(0);
+      expect(existsSync(file.filename)).toBe(false);
+      expect(existsSync(path.dirname(file.filename))).toBe(false);
+    }
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test('the nano fallback uses the same invocation file and cleans it up', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockReturnValueOnce({ error: new Error('code unavailable') } as ReturnType<typeof spawnSync>);
+    editorMock.mockImplementationOnce((...args: unknown[]) => {
+      const argsList = args[1] as string[];
+      writeFileSync(argsList[argsList.length - 1]!, 'SUBJECT: ' + CLEAN_SUBJECT + '\n\n' + CLEAN_BODY);
+      return { status: 0 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' }).mockResolvedValueOnce({ action: 'skip' });
+
+    await reviewOutreach(db, sender);
+
+    expect(editorMock.mock.calls.map(call => call[0])).toEqual(['code', 'nano']);
+    expect(editorFileAt(0)).toBe(editorFileAt(1));
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+  });
+
+  test('an unsuccessful editor cannot save partial contents and leaves no temporary file', async () => {
+    const runId = addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockImplementation((...args: unknown[]) => {
+      const argsList = args[1] as string[];
+      writeFileSync(argsList[argsList.length - 1]!, 'SUBJECT: partial change\n\n' + PLACEHOLDER_BODY);
+      return { status: 1 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' });
+
+    await expect(reviewOutreach(db, sender)).rejects.toMatchObject({ message: expect.stringContaining('Editor') });
+
+    expect(db.prepare('SELECT draft_subject, draft_body FROM agent_runs WHERE id = ?').get(runId))
+      .toEqual({ draft_subject: CLEAN_SUBJECT, draft_body: CLEAN_BODY });
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  test('a read failure still removes the invocation directory', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockImplementation((...args: unknown[]) => {
+      const argsList = args[1] as string[];
+      unlinkSync(argsList[argsList.length - 1]!);
+      return { status: 0 } as ReturnType<typeof spawnSync>;
+    });
+    promptMock.mockResolvedValueOnce({ action: 'edit' });
+
+    await expect(reviewOutreach(db, sender)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+  });
+
+  test('failure to launch both editors removes the file without saving', async () => {
+    addRun(CLEAN_SUBJECT, CLEAN_BODY);
+    editorMock.mockReturnValueOnce({ error: new Error('code unavailable') } as ReturnType<typeof spawnSync>)
+      .mockReturnValueOnce({ error: new Error('nano unavailable') } as ReturnType<typeof spawnSync>);
+    promptMock.mockResolvedValueOnce({ action: 'edit' });
+
+    await expect(reviewOutreach(db, sender)).rejects.toMatchObject({ message: 'nano unavailable' });
+
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+});
 
 test.each([
   ['both null', null, null],
@@ -334,6 +430,8 @@ describe('lint results after editing', () => {
 
     expect(db.prepare('SELECT * FROM agent_runs WHERE id = ?').get(runId)).toEqual(originalRun);
     expect(db.prepare('SELECT * FROM queue_items').get()).toEqual(originalQueue);
+    expect(existsSync(editorFileAt())).toBe(false);
+    expect(existsSync(path.dirname(editorFileAt()))).toBe(false);
     expect(sender.send).not.toHaveBeenCalled();
   });
 

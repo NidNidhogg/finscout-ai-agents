@@ -207,30 +207,38 @@ function displayItem(item: DraftedItem, index: number, total: number): void {
 
 // ── Editor ─────────────────────────────────────────────────────────────────────
 
-function runEditor(db: Database.Database, item: DraftedItem): EditedDraft | null {
-  const tmpFile = path.join(os.tmpdir(), `idec-draft-${item.id.slice(0, 8)}.txt`);
-
-  fs.writeFileSync(
-    tmpFile,
-    `SUBJECT: ${item.draftSubject}\n\n${item.draftBody}`,
-    'utf-8',
-  );
-
-  // Try VS Code first (--wait blocks until the tab is closed), fall back to nano.
-  let usedEditor = 'code';
+function readEditedDraft(item: DraftedItem): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'finscout-draft-'));
+  const tmpFile = path.join(directory, 'draft.txt');
   try {
-    console.log(`\n  Opening ${A.bold}VS Code${A.reset}…  (save and close the tab to apply)\n`);
-    const result = spawnSync('code', ['--wait', tmpFile], { stdio: 'inherit' });
-    if (result.error) throw result.error;
-  } catch {
-    usedEditor = 'nano';
-    console.log(`\n  VS Code unavailable — opening ${A.bold}nano${A.reset}…  (Ctrl+X to save and exit)\n`);
-    spawnSync('nano', [tmpFile], { stdio: 'inherit' });
-  }
-  void usedEditor;
+    fs.writeFileSync(
+      tmpFile,
+      `SUBJECT: ${item.draftSubject}\n\n${item.draftBody}`,
+      { encoding: 'utf-8', mode: 0o600, flag: 'wx' },
+    );
 
-  const updated = fs.readFileSync(tmpFile, 'utf-8');
-  try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+    // Try VS Code first (--wait blocks until the tab is closed), fall back to nano.
+    let result: ReturnType<typeof spawnSync>;
+    try {
+      console.log(`\n  Opening ${A.bold}VS Code${A.reset}…  (save and close the tab to apply)\n`);
+      result = spawnSync('code', ['--wait', tmpFile], { stdio: 'inherit' });
+      if (result.error) throw result.error;
+    } catch {
+      console.log(`\n  VS Code unavailable — opening ${A.bold}nano${A.reset}…  (Ctrl+X to save and exit)\n`);
+      result = spawnSync('nano', [tmpFile], { stdio: 'inherit' });
+    }
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      throw new Error('Editor exited before completing; changes were not saved.');
+    }
+    return fs.readFileSync(tmpFile, 'utf-8');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function runEditor(db: Database.Database, item: DraftedItem): EditedDraft | null {
+  const updated = readEditedDraft(item);
 
   const lines = updated.split('\n');
   const subjectIdx = lines.findIndex((l) => l.toLowerCase().startsWith('subject:'));
